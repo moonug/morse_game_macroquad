@@ -288,46 +288,137 @@ pub struct Audio {
     samples: Vec<Sound>,
 }
 
-impl Audio {
-    pub async fn new() -> Option<Self> {
-        let load = |bytes: &'static [u8]| async move { load_sound_from_bytes(bytes).await.ok() };
-        let audio = Self {
-            sidetone: load_sound_from_bytes(&sine_loop_wav(SIDETONE_HZ))
-                .await
-                .ok()?,
-            hiss: load_sound_from_bytes(&noise_loop_wav(3.0)).await.ok()?,
-            cw: None,
-            pending_cw: Vec::new(),
-            tape_in: load(include_bytes!("../assets/sounds/tape_in.wav")).await?,
-            tape_tear: load(include_bytes!("../assets/sounds/tape_tear.wav")).await?,
-            qsl: load(include_bytes!("../assets/sounds/qsl_out.wav")).await?,
-            bell: load(include_bytes!("../assets/sounds/bell.wav")).await?,
-            crt_on: load_sound_from_bytes(&crt_on_wav()).await.ok()?,
-            crt_off: load_sound_from_bytes(&crt_off_wav()).await.ok()?,
-            egg_music: load(include_bytes!("../assets/sounds/egg_fanfare.wav")).await?,
-            stamp: load_sound_from_bytes(&stamp_wav()).await.ok()?,
+/// Number of sounds AudioInit loads, one per step() call.
+const LOAD_COUNT: usize = 17;
+const _: () = assert!(LOAD_NAMES.len() == LOAD_COUNT);
+const LOAD_NAMES: [&str; LOAD_COUNT] = [
+    "sidetone",
+    "hiss",
+    "tape_in",
+    "tape_tear",
+    "qsl",
+    "bell",
+    "crt_on",
+    "crt_off",
+    "egg_music",
+    "stamp",
+    "pen",
+    "paper_in",
+    "key_click",
+    "carriage",
+    "cw_mail",
+    "cw_server",
+    "cw_cqd",
+];
+
+/// Incremental audio initializer: exactly one sound load per step() call,
+/// so the boot loop keeps cycling (bridge input, traces, draws) between
+/// loads instead of freezing in one multi-second frame on the Pi 1B.
+/// Every sound is still loaded before Audio is handed out — nothing goes
+/// lazy after init. Load order matches the old one-shot Audio::new.
+pub struct AudioInit {
+    loaded: Vec<Sound>,
+    started: f64,
+}
+
+/// Result of one AudioInit::step.
+pub enum AudioStep {
+    /// Sound at index with this name finished loading; call step() again
+    /// (the call after the last load returns Done).
+    Loaded(usize, &'static str),
+    /// Init finished: Some(Audio), or None if a load failed (the game
+    /// continues silent, as before).
+    Done(Option<Audio>),
+}
+
+impl Default for AudioInit {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl AudioInit {
+    pub fn new() -> Self {
+        Self {
+            loaded: Vec::new(),
+            started: macroquad::time::get_time(),
+        }
+    }
+
+    /// Wall time since the initializer was created (for the trace).
+    pub fn elapsed(&self) -> f64 {
+        macroquad::time::get_time() - self.started
+    }
+
+    /// Load exactly one sound; call once per frame until Done.
+    pub async fn step(&mut self) -> AudioStep {
+        let i = self.loaded.len();
+        let result = match i {
+            0 => load_sound_from_bytes(&sine_loop_wav(SIDETONE_HZ)).await,
+            1 => load_sound_from_bytes(&noise_loop_wav(3.0)).await,
+            2 => load_sound_from_bytes(include_bytes!("../assets/sounds/tape_in.wav")).await,
+            3 => load_sound_from_bytes(include_bytes!("../assets/sounds/tape_tear.wav")).await,
+            4 => load_sound_from_bytes(include_bytes!("../assets/sounds/qsl_out.wav")).await,
+            5 => load_sound_from_bytes(include_bytes!("../assets/sounds/bell.wav")).await,
+            6 => load_sound_from_bytes(&crt_on_wav()).await,
+            7 => load_sound_from_bytes(&crt_off_wav()).await,
+            8 => load_sound_from_bytes(include_bytes!("../assets/sounds/egg_fanfare.wav")).await,
+            9 => load_sound_from_bytes(&stamp_wav()).await,
             // The signature is the same every time, so the scratch is
             // rendered once at startup (Radio renders it on first use).
-            pen: load_sound_from_bytes(&pen_sign_wav(
-                &crate::signature::sign_speeds(&crate::signature::examiner_signature()),
-                crate::signature::SIGN_SECONDS,
-            ))
-            .await
-            .ok()?,
-            paper_in: load(include_bytes!("../assets/sounds/paper_in.wav")).await?,
-            key_click: load(include_bytes!("../assets/sounds/key.wav")).await?,
-            carriage: load(include_bytes!("../assets/sounds/carriage_return.wav")).await?,
-            samples: {
-                let mut out = Vec::new();
-                for word in ["MAIL", "SERVER", "CQD"] {
-                    out.push(
-                        load_sound_from_bytes(&render_cw_wav(word, 12.0, INCOMING_HZ))
-                            .await
-                            .ok()?,
-                    );
-                }
-                out
-            },
+            10 => {
+                load_sound_from_bytes(&pen_sign_wav(
+                    &crate::signature::sign_speeds(&crate::signature::examiner_signature()),
+                    crate::signature::SIGN_SECONDS,
+                ))
+                .await
+            }
+            11 => load_sound_from_bytes(include_bytes!("../assets/sounds/paper_in.wav")).await,
+            12 => load_sound_from_bytes(include_bytes!("../assets/sounds/key.wav")).await,
+            13 => {
+                load_sound_from_bytes(include_bytes!("../assets/sounds/carriage_return.wav")).await
+            }
+            // The license-class sample words, pre-rendered: loading a CW
+            // sound on the transition frame stalls the Pi for seconds (the
+            // audio thread is starved by the startup redraws).
+            14..=16 => {
+                let word = ["MAIL", "SERVER", "CQD"][i - 14];
+                load_sound_from_bytes(&render_cw_wav(word, 12.0, INCOMING_HZ)).await
+            }
+            _ => return AudioStep::Done(Some(self.finish())),
+        };
+        let Ok(sound) = result else {
+            return AudioStep::Done(None);
+        };
+        self.loaded.push(sound);
+        // Even the last load reports Loaded so every load is traceable;
+        // the next step() call hits the catch-all arm and returns Done.
+        AudioStep::Loaded(i, LOAD_NAMES[i])
+    }
+
+    // shortcut: sounds map to Audio fields by load position — keep this
+    // order in sync with the step() match arms above.
+    fn finish(&mut self) -> Audio {
+        debug_assert_eq!(self.loaded.len(), LOAD_COUNT);
+        let mut it = std::mem::take(&mut self.loaded).into_iter();
+        let audio = Audio {
+            sidetone: it.next().unwrap(),
+            hiss: it.next().unwrap(),
+            cw: None,
+            pending_cw: Vec::new(),
+            tape_in: it.next().unwrap(),
+            tape_tear: it.next().unwrap(),
+            qsl: it.next().unwrap(),
+            bell: it.next().unwrap(),
+            crt_on: it.next().unwrap(),
+            crt_off: it.next().unwrap(),
+            egg_music: it.next().unwrap(),
+            stamp: it.next().unwrap(),
+            pen: it.next().unwrap(),
+            paper_in: it.next().unwrap(),
+            key_click: it.next().unwrap(),
+            carriage: it.next().unwrap(),
+            samples: it.collect(),
         };
         play_sound(
             &audio.sidetone,
@@ -343,9 +434,11 @@ impl Audio {
                 volume: db(-20.0),
             },
         );
-        Some(audio)
+        audio
     }
+}
 
+impl Audio {
     pub fn crt_on(&self) {
         play_sound(
             &self.crt_on,

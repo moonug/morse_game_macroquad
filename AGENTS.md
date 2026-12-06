@@ -32,7 +32,7 @@ Rust/Macroquad port of the Morse BBS game for Raspberry Pi 1B, using a Godot bui
 
 - Never draw text into a render target before the first frame: it corrupts the font atlas and all later text renders as solid boxes (observed). Render offscreen faces lazily inside the frame loop.
 - Never switch cameras mid-scene: the CRT pass owns the camera; an inner `set_camera`/`set_default_camera` silently drops the rest of the scene to the wrong target. Pre-render instead (observed).
-- Start audio only after the first scene draw and pre-render deterministic sounds in `Audio::new` — a `load_sound_from_bytes` on a transition frame stalled the Pi ~13s on the starved audio thread (observed).
+- Start audio only after the first scene draw and pre-render every deterministic sound during init (`AudioInit::step`, one load per frame; the power-on gate waits for completion) — a `load_sound_from_bytes` on a transition frame stalled the Pi ~13s on the starved audio thread (observed).
 - The first glyph at a new font size costs 1-2s on the Pi 1B — extend `font_atlas_warmup_list` when the UI gains sizes.
 
 <!-- /bmad:context -->

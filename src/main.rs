@@ -2,7 +2,7 @@ use macroquad::conf::Conf;
 use macroquad::prelude::*;
 use macroquad::text::{load_ttf_font_from_bytes, Font};
 use macroquad::texture::{FilterMode, Texture2D};
-use morse_pi1::audio::Audio;
+use morse_pi1::audio::{Audio, AudioInit, AudioStep};
 use morse_pi1::config;
 use morse_pi1::controller::{Effect, GameController};
 use morse_pi1::crt::Crt;
@@ -55,6 +55,7 @@ struct App {
     quitting: bool,
     first_scene_drawn: bool,
     audio_started: bool,
+    audio_init: Option<AudioInit>,
     powered_on: bool,
     interactive: bool,
     audio: Option<Audio>,
@@ -428,6 +429,7 @@ impl App {
             quitting: false,
             first_scene_drawn: false,
             audio_started: false,
+            audio_init: None,
             powered_on: false,
             interactive: args.interactive,
             screen: args.screen,
@@ -1668,15 +1670,44 @@ async fn main() {
             // After the first scene draw, not a frame count or a bare
             // timer: on the Pi 1B the first frames take seconds each
             // (warmup, first cache redraws), and sound loads racing them
-            // stall the loop on the starved audio thread.
+            // stall the loop on the starved audio thread. Init is sliced:
+            // one sound load per frame (AudioInit::step), so bridge input,
+            // traces and draws keep running between loads. audio_started
+            // flips only when every sound is loaded, keeping the
+            // power-on gate below meaning "init fully completed".
             if !app.audio_started
                 && app.first_scene_drawn
                 && app.started.elapsed() >= Duration::from_millis(1500)
             {
-                app.audio_started = true;
-                app.audio = Audio::new().await;
-                if app.audio.is_none() {
-                    eprintln!("audio init failed; continuing silent");
+                let init = app.audio_init.get_or_insert_with(AudioInit::new);
+                let step_start = get_time();
+                match init.step().await {
+                    AudioStep::Loaded(index, name) => {
+                        if app.trace {
+                            eprintln!(
+                                "trace: audio load {index} {name} took {:.2} at {:.2}",
+                                get_time() - step_start,
+                                get_time()
+                            );
+                        }
+                    }
+                    AudioStep::Done(audio) => {
+                        // Total init time, not this step's: Done carries no
+                        // load of its own (the last load logged Loaded).
+                        let total = init.elapsed();
+                        if app.trace {
+                            eprintln!(
+                                "trace: audio init done took {total:.2} at {:.2}",
+                                get_time()
+                            );
+                        }
+                        app.audio_started = true;
+                        app.audio = audio;
+                        app.audio_init = None;
+                        if app.audio.is_none() {
+                            eprintln!("audio init failed; continuing silent");
+                        }
+                    }
                 }
             }
             if !app.powered_on

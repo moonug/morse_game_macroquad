@@ -59,6 +59,15 @@ pixels, so golden screenshots always use the direct path.
   dark — spreading the warmup re-uploads the whole atlas every frame and is
   slower. Audio init and the CRT power-on are scheduled by wall time
   (1.5s/2.5s), not frame count: the first Pi frames take seconds each.
+  Audio init is sliced (AudioInit in src/audio.rs): one sound load per
+  frame, so the loop keeps processing bridge input and draws between
+  loads instead of freezing in one multi-second frame. Synth steps also
+  render their WAV in-step (sine_loop_wav, crt_on_wav, pen_sign_wav,
+  render_cw_wav), so a load's trace time includes that CPU. MORSE_TRACE
+  logs each load as `trace: audio load <index> <name> took <s> at <t>`
+  plus `audio init done` (total init time), so per-load and per-frame
+  init timings are measurable on the Pi. The tube still lights only after every sound is
+  loaded and the 2.5s floor passed — nothing is lazy-loaded after init.
 - Text layout uses Godot's exact per-size font metrics (advance/height/
   ascent) from golden/reference/font_metrics.json, dumped by
   tools/capture_reference.gd --export-assets; see font_metrics() in
@@ -91,5 +100,8 @@ pixels, so golden screenshots always use the direct path.
   - never switch cameras mid-scene (the stamp face blit is camera-free,
     its face pre-rendered);
   - start audio only after the first scene draw, and pre-render every
-    deterministic sound at Audio::new (a CW load on the transition frame
-    stalled the loop ~13s on the starved audio thread).
+    deterministic sound during init (a CW load on the transition frame
+    stalled the loop ~13s on the starved audio thread). Init runs one
+    load per frame via AudioInit::step; the power-on gate waits for its
+    completion, so the full pre-render still happens while the tube is
+    dark.
