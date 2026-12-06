@@ -1,0 +1,21 @@
+[package]
+name = "morse-pi1"
+version = "0.1.0"
+edition = "2021"
+license = "MIT OR Apache-2.0"
+
+[dependencies]
+macroquad = { version = "=0.4.15", features = ["audio"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+time = { version = "0.3", features = ["formatting", "local-offset", "macros", "std"] }
+
+[patch.crates-io]
+# Local copy with panic-on-underrun replaced by recover (Pi 1B ALSA).
+quad-snd = { path = "vendor/quad-snd" }
+
+[profile.release]
+lto = true
+codegen-units = 1
+opt-level = 2
+strip = "symbols"

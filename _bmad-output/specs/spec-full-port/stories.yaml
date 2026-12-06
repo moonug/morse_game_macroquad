@@ -1,0 +1,83 @@
+# stories.yaml — execution-ordered story list for SPEC-full-port.
+# Derived from .memlog.md by bmad-spec Story Breakdown. Input for the dispatching
+# tool; not a companion. Schema: .agents/skills/bmad-spec/assets/stories-schema.md
+- id: "1"
+  title: Wide golden coverage for remaining eight screens
+  description: >-
+    CAP-1 requires both resolutions; only main is verified wide. Capture
+    actual and reference at 1280x720 for difficulty, nickname, ready,
+    playing, practice, high_scores, game_over, shift_end and run the
+    masked compare for each.
+  invoke_dev_with: >-
+    Reference captures go through tools/capture_reference.gd per
+    README.md; golden/reference/ changes only via the harness.
+- id: "2"
+  title: Numeric golden pass thresholds in compare_golden.sh
+  description: >-
+    CAP-1 success needs a decidable pass. Define per-screen RMSE and
+    AE(2%) thresholds from the accepted baseline and make
+    tools/compare_golden.sh exit non-zero on breach. Resolves Open
+    Question 1 of the spec.
+  spec_checkpoint: true
+- id: "3"
+  title: Practice E2E on Pi with the telegraph key
+  description: >-
+    CAP-4 is verified golden-only. Play Koch, free, and ear modes live
+    on the Pi 1B and confirm progression, scoring, and letter reveal
+    against reference behavior.
+  invoke_dev_with: >-
+    UDP injectors /tmp/inject_start_pi.py and /tmp/inject_egg2.py drive
+    the key bridge without hands; key bridge runs detached (setsid
+    nohup), log at ~/morse-pi1/bridge.log.
+- id: "4"
+  title: CRT glitch and animations visual check on the Pi
+  description: >-
+    CAP-6 animations are screenshot-verified but not tube-verified.
+    Confirm the Playing error glitch, license stamp, and examiner
+    signature on the actual CRT path.
+  invoke_dev_with: >-
+    MORSE_TRACE=1 and MORSE_NO_CRT=1 are the debug switches; glitch
+    needs a live error in Playing, not a screenshot flag.
+- id: "5"
+  title: Split audio init across boot frames
+  description: >-
+    CAP-7 kiosk boot shows one ~9.4s frame behind the dark tube while
+    Audio::new pre-renders all sounds. Slice the pre-render work so the
+    boot stays responsive.
+  invoke_dev_with: >-
+    Keep the wall-time startup scheduling (audio 1.5s floor, first-scene
+    gate, CRT power-on 2.5s after audio); only slice the work. All
+    deterministic sounds must still be pre-rendered before their first
+    use — a lazy load on a transition frame stalls the Pi.
+- id: "6"
+  title: Neon glow via halo texture instead of 33 draws per glyph
+  description: >-
+    CAP-6/7: the easter egg runs ~135ms/frame on the Pi because neon
+    text draws 33 passes per glyph. Replace with a halo texture or
+    shader pass targeting ~60fps. Changes visuals, so the golden
+    baseline is re-approved afterward.
+  spec_checkpoint: true
+  done_checkpoint: true
+  invoke_dev_with: >-
+    Re-baseline goldens only after the user eyeballs the diff; run this
+    after story 2 so the threshold machinery judges the new baseline.
+- id: "7"
+  title: Kiosk autostart on the Pi
+  description: >-
+    CAP-7 intent is kiosk from power-on. Add a systemd unit that starts
+    the game after morse-xorg.service, restarts it on crash, and needs
+    no SSH session.
+  spec_checkpoint: true
+  invoke_dev_with: >-
+    Pi: $MORSE_PI_HOST (ethernet) / $MORSE_PI_HOST (wifi), user moonug,
+    passwordless sudo; key bridge must also start detached.
+- id: "8"
+  title: Final Pi acceptance session
+  description: >-
+    CAP-7 success signal: a five-minute session on the real telegraph
+    key via the kiosk autostart, staying responsive, with frame
+    p50/p95/max and RSS recorded into the session notes.
+  done_checkpoint: true
+  invoke_dev_with: >-
+    Runs after story 7; metrics collection method is whatever
+    docs/armv6-build.md already prescribes.

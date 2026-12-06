@@ -1,0 +1,84 @@
+# ARMv6 build
+
+Requirements: Rust target `arm-unknown-linux-gnueabihf`, Zig, and an ARMv6
+ALSA sysroot for `libasound.so.2`.
+
+```sh
+rustup target add arm-unknown-linux-gnueabihf
+SYSROOT="${TMPDIR:-/tmp}/morse-pi1-sysroot"
+mkdir -p "$SYSROOT"
+curl -fL -o "$SYSROOT/libasound2.deb" \
+  https://deb.debian.org/debian/pool/main/a/alsa-lib/libasound2_1.2.8-1+b1_armhf.deb
+(cd "$SYSROOT" && ar -x libasound2.deb)
+tar -xf "$SYSROOT/data.tar.xz" -C "$SYSROOT"
+ln -sf libasound.so.2.0.0 "$SYSROOT/usr/lib/arm-linux-gnueabihf/libasound.so"
+RUSTC="$(rustup which rustc)" \
+RUSTFLAGS="-C target-cpu=arm1176jzf-s -L native=$SYSROOT/usr/lib/arm-linux-gnueabihf" \
+  cargo build --release --target arm-unknown-linux-gnueabihf
+```
+
+The explicit `arm1176jzf-s` CPU is required for Raspberry Pi 1B; the generic
+ARM target produced `Illegal instruction` on the board.
+
+`vendor/quad-snd` is a patched copy of quad-snd 0.2.8 (see `[patch.crates-io]`
+in Cargo.toml): ALSA underruns on the Pi 1B recover instead of panicking the
+audio thread, which otherwise leaves the game silent for the session.
+
+On the Pi, Xorg must run with glamor enabled (GPU). The stock
+`/usr/share/X11/xorg.conf.d/20-noglamor.conf` forces software rendering and
+drops the game to ~1 fps; with glamor on VC4 the menu renders at ~60 fps
+(static screens are cached into a render target) and playing/practice at
+~8 fps (full redraw every frame). `MORSE_NO_CACHE=1` disables the cache for
+A/B debugging. The cache is interactive-only: render-target blending happens
+in byte space vs the screen framebuffer's sRGB, which shifts alpha-blended
+pixels, so golden screenshots always use the direct path.
+
+## Debugging on the Pi
+
+- `MORSE_TRACE=1` logs state changes, decoded key commands and cache redraw
+  times to stderr.
+- The game binds UDP 127.0.0.1:5005 for the key bridge. To drive it without
+  the GPIO key, send the same datagrams the bridge sends (`DOWN`,
+  `UP <seconds>`); a reader thread timestamps arrivals, so injected or real
+  key timing survives slow redraw frames. `--seconds N --screenshot out.png`
+  captures the state at exit.
+- The first cache redraw of a screen costs ~0.1-0.6s on the Pi 1B; later
+  visits hit the cache. The font atlas is pre-warmed (sizes 32/42/63 plus
+  the base-size UI/box glyphs) in one early frame while the tube is still
+  dark — spreading the warmup re-uploads the whole atlas every frame and is
+  slower. Audio init and the CRT power-on are scheduled by wall time
+  (1.5s/2.5s), not frame count: the first Pi frames take seconds each.
+- Text layout uses Godot's exact per-size font metrics (advance/height/
+  ascent) from golden/reference/font_metrics.json, dumped by
+  tools/capture_reference.gd --export-assets; see font_metrics() in
+  src/render.rs. This was the single biggest golden-RMSE win (all screens
+  dropped 25-60%). The remaining diff is FreeType-vs-fontdue edge coverage
+  (hinting) — positions and bounding boxes match pixel-exactly. Keying during any freeze still decodes correctly: bridge datagrams
+  carry arrival timestamps, and a key press past the letter deadline flushes
+  the pending letter before joining the next one.
+- The CRT tube (src/crt.rs, port of shaders/overlay.gdshader) wraps
+  interactive drawing: scene -> texture -> shader (curvature, scanlines,
+  vignette, error glitch, power on/off). Ctrl+Alt+Q switches the tube off
+  and quits. An unchanged static scene is not re-rendered — the tube
+  re-shades the texture it already holds. Frame cost on the Pi 1B: ~34ms
+  idle menu, ~52ms Playing (dynamic bars force a scene pass every frame),
+  ~135ms during the easter egg (33-draw neon glow at scale 3 — the known
+  glow-optimization candidate). MORSE_NO_CRT=1 disables the tube.
+- The BTTF easter egg (src/egg.rs + Renderer::draw_easter_egg) triggers on
+  keying 88 or OUTATIME on the main menu (menu_decoded accumulation, port
+  of Main._menu_key_command); any key or a key press skips it after the
+  jump. Screenshot/golden mode has no CRT and no cache, so goldens are
+  unaffected by both.
+- License flow animations (Main.gd): the difficulty cards lift
+  (card_lift), the chosen class's sample word sounds with letter highlight,
+  ENTER stamps APPROVED (0.8s, input gated), and on the callsign screen
+  the examiner signs "S. Morse" (src/signature.rs, 1.8s + 0.6s hold,
+  input gated) before the shift starts. While animating, the screen
+  bypasses the cache and redraws each frame. Pi traps solved here:
+  - never draw text into a render target before the first frame (corrupts
+    the font atlas; the stamp face renders lazily at warmup instead);
+  - never switch cameras mid-scene (the stamp face blit is camera-free,
+    its face pre-rendered);
+  - start audio only after the first scene draw, and pre-render every
+    deterministic sound at Audio::new (a CW load on the transition frame
+    stalled the loop ~13s on the starved audio thread).

@@ -1,0 +1,38 @@
+<!-- bmad:context -->
+<!-- Verified 2026-12-06 against the uncommitted working tree (no commits yet). Managed by bmad-project-context; edits inside this block are replaced on refresh. Keep anything you want preserved outside the markers. -->
+
+## morse_game_macroquad
+
+Rust/Macroquad port of the Morse BBS game for Raspberry Pi 1B, using a Godot build as the behavioral and visual reference. Port spec: `docs/full-port-spec.md`; Pi build/ops/debugging: `docs/armv6-build.md`; BMAD planning artifacts: `_bmad-output/`.
+
+## Policy
+
+- Never modify the Godot reference checkouts `../morse_game_godot_github` and `../morse_game_godot`, and never modify `hardware/key_bridge.py` — the UDP bridge protocol is a fixed contract. Port changes go in this repo only.
+- `golden/reference/` changes only by re-running the Godot capture harness (`tools/capture_reference.gd`); never hand-edit or copy actual captures over references.
+
+## Where things are
+
+- Game loop, input, screen cache, CRT wiring: `src/main.rs`; all screen renderers and font metrics: `src/render.rs`; domain logic: `src/state.rs`, `src/controller.rs`, `src/rhythm.rs`.
+- Golden harness: `tools/capture_reference.gd` (reference), `tools/compare_golden.sh` (masked diff); screenshot CLI flags are in `README.md`.
+- The Pi key bridge (`hardware/key_bridge.py`) runs on the Pi, not here.
+
+## Running and verifying
+
+- Building for the Pi: follow `docs/armv6-build.md` — a generic ARM target builds but crashes with `Illegal instruction`; the explicit `-C target-cpu=arm1176jzf-s` flags there are required.
+- Deploy target: Pi at $MORSE_PI_HOST (ethernet) or $MORSE_PI_HOST (wifi), user `moonug`; start `key_bridge.py` with `setsid nohup ... &` so it survives SSH disconnects.
+- Golden verification is a pair: capture actual with `cargo run -- --no-bridge --frames 3 --screenshot ... --screen <state>`, then `tools/compare_golden.sh` (full commands in `README.md`).
+
+## Conventions that differ from defaults
+
+- `[patch.crates-io]` redirects quad-snd to `vendor/quad-snd` (ALSA underrun recovery for the Pi) — audio-backend fixes go there; a macroquad upgrade must re-apply the patch.
+- Screenshot mode (`--screen`) deliberately bypasses the render-target cache and the CRT shader so goldens see the raw sRGB picture — do not "optimize" that path.
+- Text layout uses Godot's exact per-size metrics table (`font_metrics()` in `src/render.rs`, dumped into `golden/reference/font_metrics.json`), not `measure_text` — regenerate via the harness `--export-assets` when sizes change.
+
+## Known pitfalls
+
+- Never draw text into a render target before the first frame: it corrupts the font atlas and all later text renders as solid boxes (observed). Render offscreen faces lazily inside the frame loop.
+- Never switch cameras mid-scene: the CRT pass owns the camera; an inner `set_camera`/`set_default_camera` silently drops the rest of the scene to the wrong target. Pre-render instead (observed).
+- Start audio only after the first scene draw and pre-render deterministic sounds in `Audio::new` — a `load_sound_from_bytes` on a transition frame stalled the Pi ~13s on the starved audio thread (observed).
+- The first glyph at a new font size costs 1-2s on the Pi 1B — extend `font_atlas_warmup_list` when the UI gains sizes.
+
+<!-- /bmad:context -->

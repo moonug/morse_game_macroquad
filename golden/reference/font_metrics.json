@@ -1,0 +1,73 @@
+{
+  "advance_m": 12.0,
+  "ascent": 16.0,
+  "char_h": 24,
+  "char_w": 12,
+  "cols": 85,
+  "font_size": 21,
+  "height": 22.0,
+  "offset_x": 2.0,
+  "offset_y": 0.0,
+  "rows": 32,
+  "size_metrics": {
+    "105": {
+      "advance_m": 59.0,
+      "ascent": 79.0,
+      "height": 106.0
+    },
+    "13": {
+      "advance_m": 7.0,
+      "ascent": 10.0,
+      "height": 14.0
+    },
+    "15": {
+      "advance_m": 8.0,
+      "ascent": 12.0,
+      "height": 16.0
+    },
+    "17": {
+      "advance_m": 10.0,
+      "ascent": 13.0,
+      "height": 18.0
+    },
+    "19": {
+      "advance_m": 11.0,
+      "ascent": 15.0,
+      "height": 20.0
+    },
+    "21": {
+      "advance_m": 12.0,
+      "ascent": 16.0,
+      "height": 22.0
+    },
+    "31": {
+      "advance_m": 17.0,
+      "ascent": 24.0,
+      "height": 32.0
+    },
+    "32": {
+      "advance_m": 18.0,
+      "ascent": 24.0,
+      "height": 32.0
+    },
+    "34": {
+      "advance_m": 19.0,
+      "ascent": 26.0,
+      "height": 35.0
+    },
+    "42": {
+      "advance_m": 24.0,
+      "ascent": 32.0,
+      "height": 43.0
+    },
+    "63": {
+      "advance_m": 35.0,
+      "ascent": 48.0,
+      "height": 64.0
+    }
+  },
+  "viewport": [
+    1024,
+    768
+  ]
+}
