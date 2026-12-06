@@ -5,18 +5,37 @@ ref="$1"
 actual="$2"
 diff_out="$3"
 fuzz="${4:-2%}"
+if [[ "$fuzz" != "2%" ]]; then
+  echo "custom fuzz '$fuzz' unsupported: thresholds are calibrated for AE(2%) only" >&2
+  exit 2
+fi
+num_re='^[0-9]+([.][0-9]+)?$'
 
-width=$(identify -format '%w' "$ref")
-height=$(identify -format '%h' "$ref")
-actual_width=$(identify -format '%w' "$actual")
-actual_height=$(identify -format '%h' "$actual")
+width=$(identify -format '%w' "$ref") || { echo "identify failed: $ref" >&2; exit 2; }
+height=$(identify -format '%h' "$ref") || { echo "identify failed: $ref" >&2; exit 2; }
+actual_width=$(identify -format '%w' "$actual") || { echo "identify failed: $actual" >&2; exit 2; }
+actual_height=$(identify -format '%h' "$actual") || { echo "identify failed: $actual" >&2; exit 2; }
+for dim in "$width" "$height" "$actual_width" "$actual_height"; do
+  if [[ ! "$dim" =~ ^[0-9]+$ ]]; then
+    echo "non-numeric image geometry (multi-frame image?): $ref / $actual" >&2
+    exit 2
+  fi
+done
 if [[ "$width" != "$actual_width" || "$height" != "$actual_height" ]]; then
   echo "size mismatch: $ref ${width}x${height}, $actual ${actual_width}x${actual_height}" >&2
   exit 2
 fi
 
-status_y=$((height - 48))
 name=$(basename "$ref")
+key="${name%.png}"
+size="${key##*-}"
+screen="${key%-"$size"}"
+if [[ "$size" != "${width}x${height}" ]]; then
+  echo "filename size mismatch: $name says $size, measured ${width}x${height}" >&2
+  exit 2
+fi
+
+status_y=$((height - 48))
 mask_args=(
   -fill black
   -draw "rectangle $((width - 80)),${status_y} $((width - 8)),$((status_y + 23))"
@@ -47,10 +66,61 @@ fi
 
 tmp_ref="${TMPDIR:-/tmp}/golden-ref-masked.png"
 tmp_actual="${TMPDIR:-/tmp}/golden-actual-masked.png"
-magick "$ref" "${mask_args[@]}" "$tmp_ref"
-magick "$actual" "${mask_args[@]}" "$tmp_actual"
+magick "$ref" "${mask_args[@]}" "$tmp_ref" || { echo "magick mask failed: $ref" >&2; exit 2; }
+magick "$actual" "${mask_args[@]}" "$tmp_actual" || { echo "magick mask failed: $actual" >&2; exit 2; }
 
-printf 'RMSE '
-compare -metric RMSE "$tmp_ref" "$tmp_actual" null: 2>&1 || true
-printf 'AE(%s) ' "$fuzz"
-compare -metric AE -fuzz "$fuzz" "$tmp_ref" "$tmp_actual" "$diff_out" 2>&1 || true
+rmse_out=$(compare -metric RMSE "$tmp_ref" "$tmp_actual" null: 2>&1 || true)
+printf 'RMSE %s\n' "$rmse_out"
+ae_out=$(compare -metric AE -fuzz "$fuzz" "$tmp_ref" "$tmp_actual" "$diff_out" 2>&1 || true)
+printf 'AE(%s) %s\n' "$fuzz" "$ae_out"
+
+thresholds="${GOLDEN_TSV:-$(cd "$(dirname "$0")" && pwd)/../golden/thresholds.tsv}"
+if [[ ! -r "$thresholds" ]]; then
+  echo "thresholds file missing or unreadable: $thresholds" >&2
+  exit 2
+fi
+bad_line=$(awk -F '\t' '
+  /^[[:space:]]*#/ || /^[[:space:]]*$/ { next }
+  NF != 4 || $3 !~ /^[0-9]+([.][0-9]+)?$/ || $4 !~ /^[0-9]+([.][0-9]+)?$/ { print NR; exit }
+' "$thresholds")
+if [[ -n "$bad_line" ]]; then
+  echo "malformed thresholds file $thresholds at line $bad_line" >&2
+  exit 2
+fi
+lookup=$(awk -F '\t' -v s="$screen" -v z="$size" '
+  $1 == s && $2 == z { n++; row = $3 "\t" $4 }
+  END { print n + 0 "\t" row }
+' "$thresholds")
+count="${lookup%%$'\t'*}"
+row="${lookup#*$'\t'}"
+if [[ "$count" == "0" ]]; then
+  echo "no threshold row for $key in $thresholds" >&2
+  exit 2
+fi
+if [[ "$count" -gt 1 ]]; then
+  echo "duplicate threshold rows for $key in $thresholds" >&2
+  exit 2
+fi
+rmse_max="${row%%$'\t'*}"
+ae_max="${row##*$'\t'}"
+
+rmse_val="$(printf '%s\n' "$rmse_out" | tail -n 1)"
+rmse_val="${rmse_val%% *}"
+ae_val="$(printf '%s\n' "$ae_out" | tail -n 1)"
+ae_val="${ae_val%% *}"
+if [[ ! "$rmse_val" =~ $num_re || ! "$ae_val" =~ $num_re ]]; then
+  echo "metric parse failure: RMSE='$rmse_out' AE='$ae_out'" >&2
+  exit 2
+fi
+breaches=""
+if awk -v v="$rmse_val" -v m="$rmse_max" 'BEGIN { exit !(v + 0 > m + 0) }'; then
+  breaches="RMSE $rmse_val > $rmse_max"
+fi
+if awk -v v="$ae_val" -v m="$ae_max" 'BEGIN { exit !(v + 0 > m + 0) }'; then
+  breaches="${breaches:+$breaches; }AE($fuzz) $ae_val > $ae_max"
+fi
+if [[ -n "$breaches" ]]; then
+  echo "threshold breach for $key: $breaches" >&2
+  exit 1
+fi
+exit 0

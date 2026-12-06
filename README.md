@@ -56,7 +56,29 @@ Golden baseline (masked RMSE / AE(2%) pixels, lower is better):
 | game_over   | 1634          | 22959           | 1491          | 23340           |
 | shift_end   | 1088          | 17833           | 1117          | 18062           |
 
-RMSE is on ImageMagick's 0-65535 quantum range; numeric pass/fail thresholds land with the threshold story (story 2 of the full-port spec).
+RMSE is on ImageMagick's 0-65535 quantum range.
+
+Pass/fail: `tools/compare_golden.sh` is decidable. It looks up the
+`<screen>-<size>` row in `golden/thresholds.tsv` (per-screen RMSE max and
+AE(2%) max = the baseline above +10%, rounded up) and exits 0 on pass, 1 on a
+metric breach, and 2 on usage or tool errors: ref/actual size mismatch,
+filename size suffix not matching the measured size, missing/malformed
+thresholds file, a screen/size with no threshold row, non-numeric threshold or
+metric values (compare/identify/magick failure) — an unknown pair or a failed
+tool never passes silently. Runs that reach the comparison print the RMSE and
+AE(2%) lines and write the masked diff PNG regardless of verdict; the early
+exit-2 paths (geometry/size errors, identify/magick failures) print only the
+error. Set GOLDEN_TSV to judge against an alternate thresholds file (used by
+`tools/compare_golden_selftest.sh`). A custom 4th fuzz argument is rejected:
+thresholds are calibrated for AE(2%) only.
+
+Re-baselining is a deliberate edit of `golden/thresholds.tsv` after
+eyeballing the diffs (there is no auto-update mode); the glow story (story 6
+of the full-port spec) will do it.
+
+`tools/compare_golden_selftest.sh` checks the exit-code contract (0/1/2) with
+synthetic images and temporary threshold rows — run it after touching
+`compare_golden.sh`.
 
 ## ARMv6 build
 

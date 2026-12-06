@@ -61,9 +61,9 @@ A mandate the author set for the project: the Godot Morse BBS game must run on a
 ## Assumptions
 
 - The current per-screen masked RMSE/AE(2%) levels (main 1588 … ready 2526) are the accepted visual baseline; the source's "pixel-for-pixel" wording is superseded by the masked-comparison practice.
+- Golden pass is decidable: per-screen-per-resolution RMSE/AE(2%) maxima live in `golden/thresholds.tsv` (baseline +10% rounded up); `tools/compare_golden.sh` exits 0 on pass, 1 on breach, 2 on usage errors, and re-baselining is a deliberate TSV edit.
 - Interactive-mode caches (render-target scene cache, CRT wrap) may diverge from golden bytes as long as screenshot mode stays raw sRGB.
 
 ## Open Questions
 
-- What numeric golden threshold (RMSE and AE(2%) per screen) formally counts as pass, replacing the source's "pixel-for-pixel" wording?
 - When the port is accepted, does `docs/full-port-spec.md` get retired in favor of this spec folder, or kept as the narrative record?
