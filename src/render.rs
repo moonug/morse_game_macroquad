@@ -4,9 +4,11 @@ use crate::egg::{self, EasterEgg};
 use crate::morse;
 use crate::scores::{self, HighScores};
 use crate::state::GameState;
+use macroquad::material::{load_material, Material, MaterialParams};
 use macroquad::prelude::*;
 use macroquad::text::{draw_text_ex, measure_text, Font, TextParams};
 use macroquad::texture::{draw_texture_ex, DrawTextureParams, Texture2D};
+use std::collections::HashMap;
 use time::OffsetDateTime;
 
 const INK: Rgba = [35, 32, 60, 255];
@@ -76,6 +78,80 @@ const EGG_FLUX: Rgba = [255, 250, 200, 255];
 const NEON_GLOW_ORANGE: Rgba = [200, 140, 80, 255];
 const NEON_GLOW_GREEN: Rgba = [80, 160, 80, 255];
 const NEON_GLOW_RED: Rgba = [160, 80, 80, 255];
+
+/// Halo blit: the cached texture holds the glow's composed ring alpha at
+/// full strength; the shader recolors it with the glow color and rescales
+/// the alpha to the frame's strength.
+const GLOW_VERTEX: &str = r#"#version 100
+attribute vec3 position;
+attribute vec2 texcoord;
+attribute vec4 color0;
+
+varying lowp vec2 uv;
+varying lowp vec4 color;
+
+uniform mat4 Model;
+uniform mat4 Projection;
+
+void main() {
+    gl_Position = Projection * Model * vec4(position, 1);
+    uv = texcoord;
+    color = color0 / 255.0;
+}"#;
+
+const GLOW_FRAGMENT: &str = r#"#version 100
+precision mediump float;
+
+varying lowp vec2 uv;
+varying lowp vec4 color;
+
+uniform sampler2D Texture;
+
+void main() {
+    // The halo atlas carries the composed ring coverage in rgb (the
+    // alpha channel composes wrong inside render targets: the shared
+    // color blend state squares the source alpha there).
+    float a = texture2D(Texture, uv).r;
+    // Approximation: the strength-scaled ring stack is
+    // 1-prod(1-a_i*s), which from the stored A = 1-prod(1-a_i) alone is
+    // only recoverable as 1-(1-A)^s when all a_i are equal; with the
+    // decreasing ring alphas (0.20/0.15/0.10/0.05) the error stays around
+    // one percentage point of coverage at the strengths used. A plain A*s
+    // tint would visibly dim half-strength halos. The strength rides in
+    // the vertex alpha so halos of different strengths batch into one
+    // draw call (per-draw-call cost dominates on the Pi 1B).
+    float scaled = 1.0 - pow(max(1.0 - a, 0.0001), color.a);
+    gl_FragColor = vec4(color.rgb, scaled);
+}"#;
+
+/// One glyph's pre-rendered glow halo: a slot in the shared halo atlas
+/// holding the 32-ring stack at full strength (composed coverage in rgb).
+/// gx/gy are the glyph's draw position inside the slot, so the blit
+/// registers pixel-exactly with the core glyph drawn at the same center.
+/// glyph_w/line_height/ascent are the measured dims, cached so the frame
+/// loop never re-measures a cached glyph.
+#[derive(Clone, Copy)]
+struct GlowHalo {
+    slot: Rect,
+    gx: f32,
+    gy: f32,
+    glyph_w: f32,
+    line_height: f32,
+    ascent: f32,
+}
+
+/// Screen draw position of a cached glyph, from its stored dims (same
+/// rounding as glyph_draw_pos, without re-measuring).
+fn halo_glyph_pos(center: Vec2, halo: &GlowHalo) -> Vec2 {
+    vec2(
+        (center.x - halo.glyph_w / 2.0).round(),
+        (center.y - halo.line_height / 2.0 + halo.ascent).round(),
+    )
+}
+
+/// All halos live in one atlas so every halo blit in a frame batches into
+/// a single draw call; per-draw-call cost dominates on the Pi 1B.
+const GLOW_ATLAS_SIZE: u32 = 1024;
 
 const VGA: [Rgba; 16] = [
     [0, 0, 0, 255],
@@ -178,6 +254,25 @@ pub struct Renderer {
     pub rows: i32,
     stamp_rt: RenderTarget,
     stamp_ready: std::cell::Cell<bool>,
+    /// Shared halo atlas; slots are shelf-packed and never evicted.
+    glow_atlas: RenderTarget,
+    /// Cleared once before the first slot render.
+    glow_atlas_ready: std::cell::Cell<bool>,
+    /// Atlas exhausted (not expected: the used (char, size) set is dozens
+    /// of slots); further glyphs keep the 33-draw fallback.
+    glow_atlas_full: std::cell::Cell<bool>,
+    /// Shelf packer cursor: x, y, current row height.
+    glow_cursor: std::cell::RefCell<(f32, f32, f32)>,
+    /// Neon glow halos by (char, size). Bounded by construction: only
+    /// glyphs actually drawn with glow get an entry (word/callsign letters
+    /// and egg text at 2-3 sizes — dozens of slots), so no eviction.
+    glow_halos: std::cell::RefCell<HashMap<(char, u16), GlowHalo>>,
+    /// Glyphs drawn without a cached halo this frame; rendered at the next
+    /// frame's safe point (ensure_glow_halos, before any camera is set).
+    glow_pending: std::cell::RefCell<Vec<(char, u16)>>,
+    /// Strength-rescaling blit material; None (shader compile failed)
+    /// falls back to the original 33-draw stack.
+    glow_material: Option<Material>,
     pub offset_x: f32,
     pub offset_y: f32,
 }
@@ -207,6 +302,43 @@ impl Renderer {
             offset_y: 0.0,
             stamp_rt: render_target(256, 96),
             stamp_ready: std::cell::Cell::new(false),
+            glow_atlas: render_target(GLOW_ATLAS_SIZE, GLOW_ATLAS_SIZE),
+            glow_atlas_ready: std::cell::Cell::new(false),
+            glow_atlas_full: std::cell::Cell::new(false),
+            glow_cursor: std::cell::RefCell::new((0.0, 0.0, 0.0)),
+            glow_halos: std::cell::RefCell::new(HashMap::new()),
+            glow_pending: std::cell::RefCell::new(Vec::new()),
+            // MORSE_NO_HALO=1 forces the 33-draw fallback (A/B debugging).
+            glow_material: if std::env::var_os("MORSE_NO_HALO").is_some() {
+                None
+            } else {
+                load_material(
+                    ShaderSource::Glsl {
+                        vertex: GLOW_VERTEX,
+                        fragment: GLOW_FRAGMENT,
+                    },
+                    MaterialParams {
+                        // Same alpha blending as the default material; the
+                        // default PipelineParams would disable blending and the
+                        // halo quad would overwrite the scene opaquely.
+                        pipeline_params: PipelineParams {
+                            color_blend: Some(macroquad::miniquad::BlendState::new(
+                                macroquad::miniquad::Equation::Add,
+                                macroquad::miniquad::BlendFactor::Value(
+                                    macroquad::miniquad::BlendValue::SourceAlpha,
+                                ),
+                                macroquad::miniquad::BlendFactor::OneMinusValue(
+                                    macroquad::miniquad::BlendValue::SourceAlpha,
+                                ),
+                            )),
+                            ..Default::default()
+                        },
+                        ..Default::default()
+                    },
+                )
+                .map_err(|err| eprintln!("glow: load_material failed: {err}; using draw stack"))
+                .ok()
+            },
         };
         renderer.recompute(width, height);
         renderer
@@ -518,14 +650,19 @@ impl Renderer {
     fn draw_neon_text(&self, center: Vec2, text: &str, size: u16, style: (Rgba, Rgba, f32)) {
         let advance = self.advance(size);
         let left = center.x - text.chars().count() as f32 * advance / 2.0;
+        let pos = |i: usize| vec2(left + (i as f32 + 0.5) * advance, center.y);
+        if let Some(material) = &self.glow_material {
+            gl_use_material(material);
+            for (i, ch) in text.chars().enumerate() {
+                if ch != ' ' {
+                    self.neon_halo(pos(i), ch, size, style);
+                }
+            }
+            gl_use_default_material();
+        }
         for (i, ch) in text.chars().enumerate() {
             if ch != ' ' {
-                self.draw_neon_glyph(
-                    vec2(left + (i as f32 + 0.5) * advance, center.y),
-                    ch,
-                    size,
-                    style,
-                );
+                self.neon_core(pos(i), ch, size, style);
             }
         }
     }
@@ -1961,8 +2098,175 @@ impl Renderer {
         }
     }
 
-    fn draw_neon_glyph(&self, center: Vec2, ch: char, size: u16, style: (Rgba, Rgba, f32)) {
+    /// Phase 1 of a neon glyph: blit the cached halo. No-op when the halo
+    /// is not cached yet (queued for ensure_glow_halos) — neon_core then
+    /// draws the full stack instead. Callers wrap runs in the glow
+    /// material so consecutive blits from the shared atlas batch into one
+    /// draw call (per-draw-call cost dominates on the Pi 1B).
+    fn neon_halo(&self, center: Vec2, ch: char, size: u16, style: (Rgba, Rgba, f32)) {
+        let (_, glow, strength) = style;
+        let Some(halo) = self.glow_halos.borrow().get(&(ch, size)).copied() else {
+            if !self.glow_atlas_full.get() {
+                let mut pending = self.glow_pending.borrow_mut();
+                if !pending.contains(&(ch, size)) {
+                    pending.push((ch, size));
+                }
+            }
+            return;
+        };
+        let pos = halo_glyph_pos(center, &halo);
+        draw_texture_ex(
+            &self.glow_atlas.texture,
+            pos.x - halo.gx,
+            pos.y - halo.gy,
+            Color::new(
+                glow[0] as f32 / 255.0,
+                glow[1] as f32 / 255.0,
+                glow[2] as f32 / 255.0,
+                strength,
+            ),
+            DrawTextureParams {
+                dest_size: Some(vec2(halo.slot.w, halo.slot.h)),
+                // Render-target rows are stored bottom-up (hence flip_y);
+                // the slot's stored row is atlas_h - y - h, not y.
+                source: Some(Rect::new(
+                    halo.slot.x,
+                    GLOW_ATLAS_SIZE as f32 - halo.slot.y - halo.slot.h,
+                    halo.slot.w,
+                    halo.slot.h,
+                )),
+                flip_y: true,
+                ..Default::default()
+            },
+        );
+    }
+
+    /// Phase 2 of a neon glyph: the core glyph, preceded by the full
+    /// 33-draw stack when no halo was blitted (first frame a glyph is
+    /// seen, atlas full, or the glow material failed to compile).
+    fn neon_core(&self, center: Vec2, ch: char, size: u16, style: (Rgba, Rgba, f32)) {
         let (color, glow, strength) = style;
+        let halo = if self.glow_material.is_some() {
+            self.glow_halos.borrow().get(&(ch, size)).copied()
+        } else {
+            None
+        };
+        if let Some(halo) = halo {
+            let pos = halo_glyph_pos(center, &halo);
+            draw_text_ex(
+                ch.to_string(),
+                pos.x,
+                pos.y,
+                TextParams {
+                    font: Some(&self.font),
+                    font_size: size,
+                    color: rgba(color),
+                    ..Default::default()
+                },
+            );
+        } else {
+            self.draw_glow_stack(center, ch, size, glow, strength);
+            self.draw_glyph_centered(center, ch, size, color);
+        }
+    }
+
+    /// Render the halos queued by the last frame's neon draws into the
+    /// shared atlas. Called once per frame before any camera is set (the
+    /// mid-scene camera-switch pitfall); an empty queue returns without
+    /// touching the target at all, so nothing — not even the one-time
+    /// clear — happens until in-frame draws have queued a glyph (the
+    /// font-atlas pitfall rules out text in targets before frame 1).
+    pub fn ensure_glow_halos(&self, trace: bool) {
+        if self.glow_material.is_none() {
+            // Fallback path caches nothing (MORSE_NO_HALO / shader failure).
+            return;
+        }
+        let pending = std::mem::take(&mut *self.glow_pending.borrow_mut());
+        if pending.is_empty() {
+            return;
+        }
+        let size = GLOW_ATLAS_SIZE as f32;
+        set_camera(&Camera2D {
+            render_target: Some(self.glow_atlas.clone()),
+            zoom: vec2(2.0 / size, -2.0 / size),
+            target: vec2(size / 2.0, size / 2.0),
+            ..Default::default()
+        });
+        if !self.glow_atlas_ready.get() {
+            clear_background(Color::new(0.0, 0.0, 0.0, 0.0));
+            self.glow_atlas_ready.set(true);
+        }
+        let mut rendered = 0;
+        for (ch, size) in pending {
+            if self.glow_halos.borrow().contains_key(&(ch, size)) {
+                continue;
+            }
+            match self.render_glow_halo(ch, size) {
+                Some(halo) => {
+                    self.glow_halos.borrow_mut().insert((ch, size), halo);
+                    rendered += 1;
+                }
+                // No room; the rest of the batch stays uncached (fallback
+                // draws) and re-queues next frame unless the atlas is full.
+                None => break,
+            }
+        }
+        set_default_camera();
+        if rendered > 0 && trace {
+            eprintln!(
+                "trace: rendered {rendered} glow halos, cache {}",
+                self.glow_halos.borrow().len()
+            );
+        }
+    }
+
+    /// The 32-ring glow of one glyph at full strength, shelf-packed into
+    /// the halo atlas (the camera is already on the atlas). The ring
+    /// copies draw white on black so the RGB channel accumulates the
+    /// composed coverage A = 1-prod(1-a_i); the blit shader recolors it
+    /// and rescales to the frame's strength. (The alpha channel is
+    /// unusable: the shared color blend state squares the source alpha
+    /// when composing inside a render target.)
+    fn render_glow_halo(&self, ch: char, size: u16) -> Option<GlowHalo> {
+        const PAD: f32 = 13.0; // widest ring (11) + AA/rounding slack
+        let text = ch.to_string();
+        let dims = measure_text(&text, Some(&self.font), size, 1.0);
+        let (line_height, ascent) = self.line_metrics(size);
+        let w = (dims.width + 2.0 * PAD).ceil().max(1.0);
+        let h = (line_height + 2.0 * PAD).ceil().max(1.0);
+        let mut cursor = self.glow_cursor.borrow_mut();
+        if cursor.0 + w > GLOW_ATLAS_SIZE as f32 {
+            cursor.0 = 0.0;
+            cursor.1 += cursor.2;
+            cursor.2 = 0.0;
+        }
+        if cursor.1 + h > GLOW_ATLAS_SIZE as f32 {
+            // This glyph does not fit a fresh row; smaller glyphs may
+            // still fit, so declare the atlas full only when not even a
+            // minimal slot fits (the glow padding alone is 26 tall).
+            if cursor.1 + 32.0 > GLOW_ATLAS_SIZE as f32 {
+                self.glow_atlas_full.set(true);
+            }
+            return None;
+        }
+        let slot = Rect::new(cursor.0, cursor.1, w, h);
+        cursor.0 += w;
+        cursor.2 = cursor.2.max(h);
+        drop(cursor);
+        let center = vec2(slot.x + w / 2.0, slot.y + h / 2.0);
+        self.draw_glow_stack(center, ch, size, [255, 255, 255, 255], 1.0);
+        Some(GlowHalo {
+            slot,
+            gx: (center.x - dims.width / 2.0).round() - slot.x,
+            gy: (center.y - line_height / 2.0 + ascent).round() - slot.y,
+            glyph_w: dims.width,
+            line_height,
+            ascent,
+        })
+    }
+
+    /// The original glow geometry: GLOW_RINGS x GLOW_DIRS offset copies.
+    fn draw_glow_stack(&self, center: Vec2, ch: char, size: u16, glow: Rgba, strength: f32) {
         for (ri, radius) in GLOW_RINGS.iter().enumerate() {
             let a = GLOW_ALPHA * strength * (1.0 - ri as f32 / GLOW_RINGS.len() as f32);
             for k in 0..GLOW_DIRS {
@@ -1976,7 +2280,6 @@ impl Renderer {
                 );
             }
         }
-        self.draw_glyph_centered(center, ch, size, color);
     }
 
     fn draw_big_letters(
@@ -2003,9 +2306,20 @@ impl Renderer {
         let big = self.font_size * WORD_SCALE;
         let letter_center_y = self.offset_y + (top_row + 1) as f32 * self.char_h;
         let hint_center_y = self.offset_y + (top_row + 2) as f32 * self.char_h + self.char_h / 2.0;
+        if let Some(material) = &self.glow_material {
+            gl_use_material(material);
+            for (i, ch) in letters.chars().enumerate() {
+                if ch == ' ' {
+                    continue;
+                }
+                let cx = start_x + (i as f32 + 0.5) * slot_w;
+                self.neon_halo(vec2(cx, letter_center_y), ch, big, styles[i]);
+            }
+            gl_use_default_material();
+        }
         for (i, ch) in letters.chars().enumerate() {
             let cx = start_x + (i as f32 + 0.5) * slot_w;
-            self.draw_neon_glyph(vec2(cx, letter_center_y), ch, big, styles[i]);
+            self.neon_core(vec2(cx, letter_center_y), ch, big, styles[i]);
             if i as i32 <= show_hint_upto {
                 let code = morse::encode_char(ch).unwrap();
                 self.draw_morse(
@@ -3500,16 +3814,22 @@ impl Renderer {
         self.draw_glyph_centered(vec2(-100.0, -100.0), ch, size, [255, 255, 255, 255]);
     }
 
-    fn draw_glyph_centered(&self, center: Vec2, ch: char, size: u16, color: Rgba) {
-        let text = ch.to_string();
-        let dims = measure_text(&text, Some(&self.font), size, 1.0);
+    /// Where draw_text_ex puts a glyph centered on center (x, baseline y).
+    fn glyph_draw_pos(&self, center: Vec2, ch: char, size: u16) -> Vec2 {
+        let dims = measure_text(ch.to_string(), Some(&self.font), size, 1.0);
         let (line_height, ascent) = self.line_metrics(size);
-        let x = (center.x - dims.width / 2.0).round();
-        let y = (center.y - line_height / 2.0 + ascent).round();
+        vec2(
+            (center.x - dims.width / 2.0).round(),
+            (center.y - line_height / 2.0 + ascent).round(),
+        )
+    }
+
+    fn draw_glyph_centered(&self, center: Vec2, ch: char, size: u16, color: Rgba) {
+        let pos = self.glyph_draw_pos(center, ch, size);
         draw_text_ex(
-            &text,
-            x,
-            y,
+            ch.to_string(),
+            pos.x,
+            pos.y,
             TextParams {
                 font: Some(&self.font),
                 font_size: size,

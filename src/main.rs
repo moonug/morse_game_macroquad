@@ -1473,15 +1473,22 @@ impl App {
         if self.state.current_state == State::DifficultySelect && self.stamp_start >= 0.0 {
             self.renderer.ensure_stamp_face();
         }
+        // Glow halos render into their own targets with camera switches;
+        // like the stamp face they must run before any camera is set.
+        self.renderer.ensure_glow_halos(self.trace);
         // The egg is animated and opaque: draw it instead of the (cached)
         // menu while it plays (EasterEgg is a Control over the viewport).
         if self.egg.is_playing() {
+            let started = Instant::now();
             if crt_on {
                 self.set_crt_camera();
             }
             self.renderer.draw_easter_egg(&self.egg, get_time() as f64);
             if crt_on {
                 self.finish_crt();
+            }
+            if self.trace {
+                eprintln!("trace: egg frame took {:?}", started.elapsed());
             }
             return;
         }
@@ -1519,9 +1526,14 @@ impl App {
                 }
                 self.draw_cached();
                 match self.state.current_state {
-                    State::Playing => self
-                        .renderer
-                        .draw_playing_dynamic(&self.state, get_time() as f64),
+                    State::Playing => {
+                        let started = Instant::now();
+                        self.renderer
+                            .draw_playing_dynamic(&self.state, get_time() as f64);
+                        if self.trace {
+                            eprintln!("trace: playing dynamic took {:?}", started.elapsed());
+                        }
+                    }
                     // Nickname: marks only, no decoded (letters go into the
                     // callsign) — Main._draw_dynamic NICKNAME_INPUT branch.
                     State::NicknameInput => {

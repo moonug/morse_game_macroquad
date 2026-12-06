@@ -81,9 +81,28 @@ pixels, so golden screenshots always use the direct path.
   vignette, error glitch, power on/off). Ctrl+Alt+Q switches the tube off
   and quits. An unchanged static scene is not re-rendered — the tube
   re-shades the texture it already holds. Frame cost on the Pi 1B: ~34ms
-  idle menu, ~52ms Playing (dynamic bars force a scene pass every frame),
-  ~135ms during the easter egg (33-draw neon glow at scale 3 — the known
-  glow-optimization candidate). MORSE_NO_CRT=1 disables the tube.
+  idle menu, ~61ms Playing (dynamic bars force a scene pass every frame),
+  ~108ms median easter egg — from the story-6 same-binary A/B on
+  2026-12-06 (MORSE_NO_HALO vs halo path): egg 169.8 -> 108.5ms median,
+  Playing 60.8 vs 62.7ms (+3%, within run-to-run noise). The older ~52ms
+  Playing / ~135ms egg figures came from earlier sessions under other
+  conditions and are not comparable. The MORSE_TRACE egg/playing timings
+  bracket the scene draw only, not the halo-render step at the frame top.
+  MORSE_NO_CRT=1 disables the tube.
+- Neon glow renders via a shared halo atlas (Renderer::ensure_glow_halos):
+  each (char, size) glow is pre-rendered once into a 1024x1024 render
+  target (the 32-ring stack at full strength, composed coverage in rgb —
+  the alpha channel composes wrong inside render targets), and per frame
+  the halos are blitted with the strength in the vertex alpha; the glow
+  material's shader rescales coverage as 1-(1-A)^strength so half-strength
+  halos keep their shape. All halo blits batch into one draw call: on the
+  Pi 1B per-draw-call cost dominates, so per-glyph textures or material
+  switches are slower than the 33-draw stack they replace (measured 3x
+  slower in the egg). Halos render lazily at the top of the frame, before
+  any camera is set — the same safe point as the stamp face. Halos now
+  draw under all cores and the interleaved morse hint codes of the same
+  text run instead of interleaved; invisible in practice, goldens
+  confirm. MORSE_NO_HALO=1 forces the old 33-draw path for A/B.
 - The BTTF easter egg (src/egg.rs + Renderer::draw_easter_egg) triggers on
   keying 88 or OUTATIME on the main menu (menu_decoded accumulation, port
   of Main._menu_key_command); any key or a key press skips it after the

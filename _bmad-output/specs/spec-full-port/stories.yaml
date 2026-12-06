@@ -61,6 +61,33 @@
   invoke_dev_with: >-
     Re-baseline goldens only after the user eyeballs the diff; run this
     after story 2 so the threshold machinery judges the new baseline.
+- id: "6c"
+  title: CRT golden baseline for the tube look
+  description: >-
+    The CRT pass is deliberately outside every golden. Capture reference
+    (Godot harness with the overlay enabled) and actual (new with-CRT
+    screenshot flag) for all screens at both resolutions as
+    <screen>-crt-<size>.png, add threshold rows, so shader work becomes
+    decidable. Approved new test infrastructure.
+  spec_checkpoint: false
+  invoke_dev_with: >-
+    Naming <screen>-crt-<size>.png keeps the existing key parser and
+    per-screen masks working unchanged. Pi was rebooted 2026-12-07 —
+    verify bridge/Xorg before any Pi step.
+- id: "6b"
+  title: Egg frame-time push, profile first
+  description: >-
+    Egg median is 108.5ms on the Pi after the halo atlas; the remaining
+    cost is the egg scene plus the CRT pass. Profile the shares
+    (CRT / fire trails / halo / egg phases), then optimize the top
+    contributor — candidates: static LUT in the CRT shader, particle
+    cost, partial caching of static egg phases.
+  spec_checkpoint: true
+  done_checkpoint: true
+  invoke_dev_with: >-
+    Judge shader changes against the story-6c CRT golden, not by eye
+    alone. Pi was hard-offline once under measurement load (rebooted);
+    keep measurement runs short and watch for recurrence.
 - id: "7"
   title: Kiosk autostart on the Pi
   description: >-
