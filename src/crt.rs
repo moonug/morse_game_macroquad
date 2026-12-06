@@ -153,6 +153,12 @@ impl Crt {
         })
     }
 
+    /// Skip the power animation: tube fully open, steady picture (static
+    /// screenshot capture).
+    pub fn force_open(&mut self) {
+        self.anim = None;
+    }
+
     /// Switch-on: a beat of black, a dot stretches into a glowing line, the
     /// line opens to the full picture and the glow fades.
     pub fn power_on(&mut self, now: f64) {

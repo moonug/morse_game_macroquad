@@ -1,4 +1,4 @@
-# screen	size	rmse_max	ae_max  (baseline from README table +10%, rounded up; re-baseline is a deliberate edit)
+# screen	size	rmse_max	ae_max  (baseline from README table +10%, rounded up; re-baseline is a deliberate edit); ae_max "-" = AE not gated (CRT rows)
 main	1024x768	1747	23473
 main	1280x720	1627	23429
 difficulty	1024x768	1866	26693
@@ -17,3 +17,21 @@ game_over	1024x768	1798	25255
 game_over	1280x720	1641	25674
 shift_end	1024x768	1197	19617
 shift_end	1280x720	1229	19869
+main-crt	1024x768	6866	-
+main-crt	1280x720	8272	-
+difficulty-crt	1024x768	8118	-
+difficulty-crt	1280x720	7067	-
+nickname-crt	1024x768	7677	-
+nickname-crt	1280x720	4072	-
+ready-crt	1024x768	8328	-
+ready-crt	1280x720	8371	-
+playing-crt	1024x768	6018	-
+playing-crt	1280x720	7143	-
+practice-crt	1024x768	9166	-
+practice-crt	1280x720	5224	-
+high_scores-crt	1024x768	8141	-
+high_scores-crt	1280x720	5704	-
+game_over-crt	1024x768	7448	-
+game_over-crt	1280x720	6067	-
+shift_end-crt	1024x768	9041	-
+shift_end-crt	1280x720	5713	-

@@ -15,6 +15,7 @@ cp "$here/../golden/thresholds.tsv" "$tsv"
 printf 'selftest\t256x64\t100\t100\n' >> "$tsv"
 printf 'selftest_ae\t256x64\t999999999\t1\n' >> "$tsv"
 printf 'selftest_rmse\t256x64\t1\t999999999\n' >> "$tsv"
+printf 'selftest-crt\t256x64\t10000\t-\n' >> "$tsv"
 export GOLDEN_TSV="$tsv"
 
 # 256x64 keeps every mask rectangle in-bounds; "selftest*" matches no special-case mask.
@@ -23,6 +24,7 @@ export GOLDEN_TSV="$tsv"
 magick -size 256x64 xc:black "$tmp/selftest-256x64.png"
 magick -size 256x64 xc:black "$tmp/selftest_ae-256x64.png"
 magick -size 256x64 xc:black "$tmp/selftest_rmse-256x64.png"
+magick -size 256x64 xc:black "$tmp/selftest-crt-256x64.png"
 magick -size 256x64 xc:black "$tmp/actual-same.png"
 magick -size 256x64 xc:white "$tmp/actual-white.png"
 magick -size 256x64 xc:black -fill white -draw "rectangle 0,0 9,9" "$tmp/actual-slightly.png"
@@ -42,6 +44,9 @@ run "pass on identical" 0 "$compare" "$tmp/selftest-256x64.png" "$tmp/actual-sam
 run "breach on black-vs-white" 1 "$compare" "$tmp/selftest-256x64.png" "$tmp/actual-white.png" "$tmp/d2.png"
 run "AE-only breach" 1 "$compare" "$tmp/selftest_ae-256x64.png" "$tmp/actual-slightly.png" "$tmp/d3.png"
 run "RMSE-only breach" 1 "$compare" "$tmp/selftest_rmse-256x64.png" "$tmp/actual-slightly.png" "$tmp/d4.png"
+# dashed <screen>-crt key parses; '-' ae_max skips the AE check (actual-slightly
+# has AE > 0 and would breach any small numeric ae_max) while RMSE decides
+run "crt row: '-' AE sentinel, dashed key" 0 "$compare" "$tmp/selftest-crt-256x64.png" "$tmp/actual-slightly.png" "$tmp/d4b.png"
 run "unknown key with valid images" 2 "$compare" "$tmp/unknown-256x64.png" "$tmp/actual-same.png" "$tmp/d5.png"
 run "missing thresholds file" 2 env GOLDEN_TSV="$tmp/no-such.tsv" "$compare" "$tmp/selftest-256x64.png" "$tmp/actual-same.png" "$tmp/d6.png"
 run "misnamed image size" 2 "$compare" "$tmp/selftest-128x64.png" "$tmp/actual-same.png" "$tmp/d7.png"

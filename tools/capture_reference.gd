@@ -4,6 +4,7 @@ var _out := ""
 var _state := "main"
 var _size := Vector2i(1024, 768)
 var _export_assets := false
+var _crt := false
 
 func _initialize() -> void:
     var args := OS.get_cmdline_user_args()
@@ -22,6 +23,8 @@ func _initialize() -> void:
                 _size = Vector2i(int(parts[0]), int(parts[1]))
             "--export-assets":
                 _export_assets = true
+            "--crt":
+                _crt = true
         i += 1
     if _out.is_empty():
         push_error("capture_reference: --out is required")
@@ -39,6 +42,16 @@ func _initialize() -> void:
     _setup_state(main)
     for frame in 90:
         await process_frame
+    if _crt:
+        # The Overlay power-on tween owns power_x/y/glow while it runs; pin
+        # the tube fully open and give Overlay._process two frames to push
+        # the values into the shader before the capture.
+        var crt_overlay := main.get_parent().get_parent()
+        crt_overlay.power_x = 1.0
+        crt_overlay.power_y = 1.0
+        crt_overlay.power_glow = 0.0
+        await process_frame
+        await process_frame
     var image := get_root().get_texture().get_image()
     var error := image.save_png(_out)
     if error != OK:
@@ -53,9 +66,12 @@ func _setup_state(main: Control) -> void:
     var game_state := get_root().get_node("GameState")
     var config := get_root().get_node("Config")
     var radio := get_root().get_node("Radio")
-    config.enable_crt = false
+    config.enable_crt = _crt
     var crt := main.get_parent().get_parent()
-    crt.material = null
+    if not _crt:
+        # Flat capture: drop the tube shader so the reference sees the raw
+        # screen (the --crt mode keeps it for the tube baseline).
+        crt.material = null
     crt.power_x = 1.0
     crt.power_y = 1.0
     crt.power_glow = 0.0

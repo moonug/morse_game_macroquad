@@ -25,7 +25,7 @@ Rust/Macroquad port of the Morse BBS game for Raspberry Pi 1B, using a Godot bui
 ## Conventions that differ from defaults
 
 - `[patch.crates-io]` redirects quad-snd to `vendor/quad-snd` (ALSA underrun recovery for the Pi) — audio-backend fixes go there; a macroquad upgrade must re-apply the patch.
-- Screenshot mode (`--screen`) deliberately bypasses the render-target cache and the CRT shader so goldens see the raw sRGB picture — do not "optimize" that path.
+- Screenshot mode (`--screen`) deliberately bypasses the render-target cache and the CRT shader so goldens see the raw sRGB picture — do not "optimize" that path. `--screenshot-crt` is the explicit exception: it routes the seeded screen through the real tube pass for the `<screen>-crt-<size>` golden pairs (RMSE-gated; AE saturates on scanlines).
 - Text layout uses Godot's exact per-size metrics table (`font_metrics()` in `src/render.rs`, dumped into `golden/reference/font_metrics.json`), not `measure_text` — regenerate via the harness `--export-assets` when sizes change.
 
 ## Known pitfalls

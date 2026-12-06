@@ -42,6 +42,49 @@ cargo run -- --no-bridge --frames 3 --screenshot "golden/actual/$s-$size.png" \
 tools/compare_golden.sh "golden/reference/$s-$size.png" "golden/actual/$s-$size.png" "golden/diff/$s-$size.png"
 ```
 
+CRT (tube) pairs — same flow with the tube on. The files are named
+`<screen>-crt-<size>.png`, so the compare parses screen=`<screen>-crt` (its
+own threshold rows) while the per-screen masks still apply:
+
+```sh
+# states: main difficulty nickname ready playing practice high_scores game_over shift_end
+s=main; size=1024x768; w=1024; h=768
+
+# reference (Godot, harness --crt keeps the overlay shader and pins the tube open)
+HOME="${TMPDIR%/}/opencode/morse-golden-home" godot --path ../morse_game_godot_github \
+  --script "$PWD/tools/capture_reference.gd" -- --state "$s" --size "$size" --crt \
+  --out "$PWD/golden/reference/$s-crt-$size.png"
+
+# actual (Macroquad, real interactive tube path: scene -> RT -> CRT shader, tube forced open)
+cargo run -- --no-bridge --frames 3 --screenshot-crt "golden/actual/$s-crt-$size.png" \
+  --width "$w" --height "$h" --screen "$s"
+
+tools/compare_golden.sh "golden/reference/$s-crt-$size.png" "golden/actual/$s-crt-$size.png" "golden/diff/$s-crt-$size.png"
+```
+
+CRT rows are RMSE-gated only: AE(2%) saturates on scanline imagery (the
+scanline micro-phase between Godot's overlay and the port's tube shifts most
+pixels beyond the fuzz, so AE carries no signal) and its threshold column is
+the `-` sentinel. The RMSE thresholds are much looser than the flat ones by
+design: the tube path renders the scene into an RGBA8 render target
+(byte-space blending, what the Pi actually shows), which sits ~5-8% darker on
+paper than Godot's sRGB-blended SubViewport. The rows gate regressions
+against that accepted baseline, not pixel parity.
+
+CRT golden baseline (masked RMSE, lower is better; AE(2%) not gated):
+
+| screen      | 1024x768 RMSE | 1280x720 RMSE |
+|-------------|---------------|---------------|
+| main        | 6242          | 7520          |
+| difficulty  | 7380          | 6424          |
+| nickname    | 6979          | 3701          |
+| ready       | 7570          | 7610          |
+| playing     | 5470          | 6494          |
+| practice    | 8333          | 4749          |
+| high_scores | 7400          | 5185          |
+| game_over   | 6770          | 5515          |
+| shift_end   | 8219          | 5194          |
+
 Golden baseline (masked RMSE / AE(2%) pixels, lower is better):
 
 | screen      | 1024x768 RMSE | 1024x768 AE(2%) | 1280x720 RMSE | 1280x720 AE(2%) |
@@ -59,9 +102,11 @@ Golden baseline (masked RMSE / AE(2%) pixels, lower is better):
 RMSE is on ImageMagick's 0-65535 quantum range.
 
 Pass/fail: `tools/compare_golden.sh` is decidable. It looks up the
-`<screen>-<size>` row in `golden/thresholds.tsv` (per-screen RMSE max and
-AE(2%) max = the baseline above +10%, rounded up) and exits 0 on pass, 1 on a
-metric breach, and 2 on usage or tool errors: ref/actual size mismatch,
+`<screen>-<size>` row in `golden/thresholds.tsv` (CRT pairs key as
+`<screen>-crt`) — per-screen RMSE max and AE(2%) max = the matching baseline
+table above +10%, rounded up; an ae_max of `-` skips the AE check (CRT rows)
+— and exits 0 on pass, 1 on a metric breach, and 2 on usage or tool errors:
+ref/actual size mismatch,
 filename size suffix not matching the measured size, missing/malformed
 thresholds file, a screen/size with no threshold row, non-numeric threshold or
 metric values (compare/identify/magick failure) — an unknown pair or a failed

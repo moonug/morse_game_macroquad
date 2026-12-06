@@ -81,7 +81,7 @@ if [[ ! -r "$thresholds" ]]; then
 fi
 bad_line=$(awk -F '\t' '
   /^[[:space:]]*#/ || /^[[:space:]]*$/ { next }
-  NF != 4 || $3 !~ /^[0-9]+([.][0-9]+)?$/ || $4 !~ /^[0-9]+([.][0-9]+)?$/ { print NR; exit }
+  NF != 4 || $3 !~ /^[0-9]+([.][0-9]+)?$/ || ($4 != "-" && $4 !~ /^[0-9]+([.][0-9]+)?$/) { print NR; exit }
 ' "$thresholds")
 if [[ -n "$bad_line" ]]; then
   echo "malformed thresholds file $thresholds at line $bad_line" >&2
@@ -116,7 +116,9 @@ breaches=""
 if awk -v v="$rmse_val" -v m="$rmse_max" 'BEGIN { exit !(v + 0 > m + 0) }'; then
   breaches="RMSE $rmse_val > $rmse_max"
 fi
-if awk -v v="$ae_val" -v m="$ae_max" 'BEGIN { exit !(v + 0 > m + 0) }'; then
+# ae_max "-": AE not gated for this row (CRT pairs, where AE(2%) saturates
+# on scanline micro-phase); the AE metric line above still prints.
+if [[ "$ae_max" != "-" ]] && awk -v v="$ae_val" -v m="$ae_max" 'BEGIN { exit !(v + 0 > m + 0) }'; then
   breaches="${breaches:+$breaches; }AE($fuzz) $ae_val > $ae_max"
 fi
 if [[ -n "$breaches" ]]; then

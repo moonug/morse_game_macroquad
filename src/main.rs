@@ -24,6 +24,7 @@ struct Args {
     frames: Option<u64>,
     seconds: Option<f64>,
     screenshot: Option<String>,
+    screenshot_crt: bool,
     width: u32,
     height: u32,
     screen: String,
@@ -47,6 +48,7 @@ struct App {
     frame_limit: Option<u64>,
     time_limit: Option<Duration>,
     screenshot: Option<String>,
+    screenshot_crt: bool,
     screen: String,
     cache: RenderTarget,
     cache_key: String,
@@ -89,6 +91,7 @@ fn parse_args() -> Args {
         frames: None,
         seconds: None,
         screenshot: None,
+        screenshot_crt: false,
         width: 1024,
         height: 768,
         screen: "main".to_string(),
@@ -100,7 +103,20 @@ fn parse_args() -> Args {
             "--no-bridge" => args.no_bridge = true,
             "--frames" => args.frames = iter.next().and_then(|value| value.parse().ok()),
             "--seconds" => args.seconds = iter.next().and_then(|value| value.parse().ok()),
-            "--screenshot" => args.screenshot = iter.next(),
+            "--screenshot" => {
+                args.screenshot = iter.next();
+                // Last screenshot flag wins: a plain --screenshot after
+                // --screenshot-crt captures the flat picture again.
+                args.screenshot_crt = false;
+            }
+            "--screenshot-crt" => {
+                args.screenshot = iter.next();
+                if args.screenshot.is_none() {
+                    eprintln!("--screenshot-crt requires a file path");
+                    std::process::exit(2);
+                }
+                args.screenshot_crt = true;
+            }
             "--width" => {
                 args.width = iter
                     .next()
@@ -185,13 +201,32 @@ impl App {
         cache.texture.set_filter(FilterMode::Nearest);
         let crt_target = render_target(args.width, args.height);
         crt_target.texture.set_filter(FilterMode::Nearest);
-        // The CRT tube exists only in interactive mode: screenshot/golden
-        // captures must keep the direct, unshaded picture.
-        let crt = if args.interactive {
-            Crt::new(args.width as f32, args.height as f32)
+        // The CRT tube exists in interactive mode and in --screenshot-crt
+        // captures; plain screenshot/golden captures keep the direct,
+        // unshaded picture. The screenshot tube is forced fully open (no
+        // power animation) so frame 2 is already the steady tube look.
+        let crt = if args.interactive || args.screenshot_crt {
+            let mut crt = Crt::new(args.width as f32, args.height as f32);
+            if args.screenshot_crt {
+                if let Some(tube) = crt.as_mut() {
+                    tube.force_open();
+                }
+            }
+            crt
         } else {
             None
         };
+        if args.screenshot_crt {
+            if crt.is_none() {
+                // A flat picture under a -crt name would pass as a tube
+                // capture; refuse instead.
+                eprintln!("CRT shader unavailable");
+                std::process::exit(2);
+            }
+            if std::env::var_os("MORSE_NO_CRT").is_some() {
+                eprintln!("warning: MORSE_NO_CRT ignored in --screenshot-crt mode");
+            }
+        }
         match args.screen.as_str() {
             "main" => {}
             "difficulty" => state.current_state = State::DifficultySelect,
@@ -422,6 +457,7 @@ impl App {
             frame_limit: args.frames,
             time_limit: args.seconds.map(Duration::from_secs_f64),
             screenshot: args.screenshot,
+            screenshot_crt: args.screenshot_crt,
             cache,
             cache_key: String::new(),
             crt,
@@ -1463,11 +1499,14 @@ impl App {
     }
 
     fn draw(&mut self) {
-        // The CRT tube wraps interactive drawing: the scene goes into a
-        // texture drawn through the CRT material. Screenshot mode skips it
-        // so golden comparisons see the unshaded picture.
-        let crt_on =
-            self.interactive && self.crt.is_some() && std::env::var_os("MORSE_NO_CRT").is_none();
+        // The CRT tube wraps interactive and --screenshot-crt drawing: the
+        // scene goes into a texture drawn through the CRT material. Plain
+        // screenshot mode skips it so golden comparisons see the unshaded
+        // picture.
+        // MORSE_NO_CRT must not flatten a --screenshot-crt capture (warned
+        // about at startup).
+        let no_crt_env = std::env::var_os("MORSE_NO_CRT").is_some() && !self.screenshot_crt;
+        let crt_on = (self.interactive || self.screenshot_crt) && self.crt.is_some() && !no_crt_env;
         // The stamp face renders into its own target with a camera switch;
         // do it before the CRT camera is set (first stamp frame only).
         if self.state.current_state == State::DifficultySelect && self.stamp_start >= 0.0 {
