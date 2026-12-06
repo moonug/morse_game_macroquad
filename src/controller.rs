@@ -579,9 +579,14 @@ impl GameController {
         effects
     }
 
+    /// The app owns the ether toggle (AS prosign); keep the pre-ear saved
+    /// state in sync so leaving ear restores what the user actually had.
+    pub fn sync_ether(&mut self, on: bool) {
+        self.ether_before_ear = on;
+    }
+
     fn ear_mute(&mut self, on: bool) -> Vec<Effect> {
         if on && !self.ear_muted {
-            self.ether_before_ear = true;
             self.ear_muted = true;
             vec![Effect::SetEther(false)]
         } else if !on && self.ear_muted {
@@ -612,6 +617,33 @@ impl GameController {
         state.practice_new_letter_time = -1.0;
         effects.extend(self.generate_practice_letter(state, false));
         effects
+    }
+
+    /// Port of the practice arm of Main._on_keyed_game_command: dispatch a
+    /// decoded prosign command. None for anything else (the app owns ether
+    /// and unknown commands).
+    pub fn dispatch_practice_command(
+        &mut self,
+        state: &mut GameState,
+        rhythm: &mut Rhythm,
+        command: &str,
+        now: f64,
+    ) -> Option<Vec<Effect>> {
+        if state.current_state != State::Practice {
+            return None;
+        }
+        let mut effects = Vec::new();
+        match command {
+            "back" => {
+                effects.extend(self.leave_practice());
+                state.change_state(State::MainMenu, rhythm, now);
+            }
+            "clear" => self.clear_practice_input(state),
+            "next" => effects.extend(self.toggle_practice_mode(state)),
+            "replay" => self.replay_practice_sound(state, 0.0, &mut effects),
+            _ => return None,
+        }
+        Some(effects)
     }
 
     fn random_free_char(&mut self, not_this: &str) -> String {
@@ -897,5 +929,89 @@ mod tests {
         }
         assert_eq!(state.practice_level, 3);
         assert!(!state.practice_recent.is_empty() || state.practice_new_letter_time >= 0.0);
+    }
+
+    #[test]
+    fn practice_command_back_leaves_to_menu() {
+        let (mut state, _words, _scores, mut rhythm, mut controller) = setup();
+        controller.start_practice_mode(&mut state, &mut rhythm, 0.0);
+        assert_eq!(state.current_state, State::Practice);
+        controller
+            .dispatch_practice_command(&mut state, &mut rhythm, "back", 1.0)
+            .expect("back dispatches in practice");
+        assert_eq!(state.current_state, State::MainMenu);
+    }
+
+    #[test]
+    fn practice_command_clear_clears_sequence() {
+        let (mut state, _words, _scores, mut rhythm, mut controller) = setup();
+        controller.start_practice_mode(&mut state, &mut rhythm, 0.0);
+        controller.current_sequence = "-.-".to_string();
+        state.practice_letter_color = "red".to_string();
+        controller
+            .dispatch_practice_command(&mut state, &mut rhythm, "clear", 1.0)
+            .expect("clear dispatches in practice");
+        assert!(controller.current_sequence.is_empty());
+        assert_eq!(state.practice_letter_color, "white");
+    }
+
+    #[test]
+    fn practice_command_next_cycles_modes() {
+        let (mut state, _words, _scores, mut rhythm, mut controller) = setup();
+        controller.start_practice_mode(&mut state, &mut rhythm, 0.0);
+        assert_eq!(state.practice_mode, "koch");
+        for expected in ["free", "ear", "koch"] {
+            controller
+                .dispatch_practice_command(&mut state, &mut rhythm, "next", 1.0)
+                .expect("next dispatches in practice");
+            assert_eq!(state.practice_mode, expected);
+        }
+    }
+
+    #[test]
+    fn practice_command_replay_sounds_ear_letter() {
+        let (mut state, _words, _scores, mut rhythm, mut controller) = setup();
+        controller.start_practice_mode(&mut state, &mut rhythm, 0.0);
+        for _ in 0..2 {
+            controller.dispatch_practice_command(&mut state, &mut rhythm, "next", 1.0);
+        }
+        assert_eq!(state.practice_mode, "ear");
+        let letter = state.practice_letter.clone();
+        assert!(!letter.is_empty());
+        let effects = controller
+            .dispatch_practice_command(&mut state, &mut rhythm, "replay", 2.0)
+            .expect("replay dispatches in practice");
+        assert!(effects.iter().any(|effect| matches!(
+            effect,
+            Effect::PlayCw { text, .. } if text == &letter
+        )));
+    }
+
+    #[test]
+    fn practice_command_ignores_ether_and_unknown() {
+        let (mut state, _words, _scores, mut rhythm, mut controller) = setup();
+        controller.start_practice_mode(&mut state, &mut rhythm, 0.0);
+        for command in ["ether", "bogus"] {
+            assert!(controller
+                .dispatch_practice_command(&mut state, &mut rhythm, command, 1.0)
+                .is_none());
+        }
+    }
+
+    #[test]
+    fn leaving_ear_restores_synced_ether_state() {
+        let (mut state, _words, _scores, mut rhythm, mut controller) = setup();
+        controller.start_practice_mode(&mut state, &mut rhythm, 0.0);
+        controller.dispatch_practice_command(&mut state, &mut rhythm, "next", 1.0); // free
+        controller.sync_ether(false); // user keyed AS off before ear
+        let effects = controller
+            .dispatch_practice_command(&mut state, &mut rhythm, "next", 1.0) // ear
+            .expect("next dispatches");
+        assert!(effects.contains(&Effect::SetEther(false))); // muted in ear
+        let effects = controller
+            .dispatch_practice_command(&mut state, &mut rhythm, "back", 2.0)
+            .expect("back dispatches");
+        // Restores the synced pre-ear state (off), not a hardcoded on.
+        assert!(effects.contains(&Effect::SetEther(false)));
     }
 }

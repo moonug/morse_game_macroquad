@@ -36,3 +36,7 @@ Rust/Macroquad port of the Morse BBS game for Raspberry Pi 1B, using a Godot bui
 - The first glyph at a new font size costs 1-2s on the Pi 1B — extend `font_atlas_warmup_list` when the UI gains sizes.
 
 <!-- /bmad:context -->
+
+## Practice E2E on the Pi
+
+`python3 tools/e2e_practice_pi.py` starts the game under Xorg with MORSE_TRACE=1, injects prosigns/letters over UDP 5005 and asserts mode cycling, scoring, ear reveal and ether save/restore from the trace; needs the ARMv6 binary at /tmp/morse-pi1 and the key bridge running; artifacts in `target/e2e-practice/`.

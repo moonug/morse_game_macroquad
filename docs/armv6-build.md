@@ -35,6 +35,11 @@ pixels, so golden screenshots always use the direct path.
 
 ## Debugging on the Pi
 
+- `python3 tools/e2e_practice_pi.py` runs the practice E2E against the Pi:
+  starts the game under Xorg with MORSE_TRACE=1, injects prosigns/letters
+  over UDP 5005 and asserts mode cycling, scoring and ear reveal from the
+  trace; artifacts land in target/e2e-practice/.
+
 - `MORSE_TRACE=1` logs state changes, decoded key commands and cache redraw
   times to stderr.
 - The game binds UDP 127.0.0.1:5005 for the key bridge. To drive it without

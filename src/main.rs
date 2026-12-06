@@ -78,6 +78,7 @@ struct App {
     ether_on: bool,
     trace: bool,
     trace_state: Option<State>,
+    trace_practice: Option<String>,
     warm_queue: Vec<(char, u16)>,
 }
 
@@ -407,6 +408,7 @@ impl App {
             ether_on: true,
             trace: std::env::var_os("MORSE_TRACE").is_some(),
             trace_state: None,
+            trace_practice: None,
             warm_queue: if args.interactive {
                 Renderer::font_atlas_warmup_list()
             } else {
@@ -1057,6 +1059,58 @@ impl App {
         }
     }
 
+    /// Port of Main._toggle_ether (Radio.toggle_ether; the port has no
+    /// receptions to cut).
+    fn toggle_ether(&mut self) {
+        self.ether_on = !self.ether_on;
+        self.controller.sync_ether(self.ether_on);
+        if self.trace {
+            eprintln!(
+                "trace: ether {} at {:.2}",
+                if self.ether_on { "on" } else { "off" },
+                get_time()
+            );
+        }
+        if let Some(audio) = &self.audio {
+            audio.set_ether(self.ether_on);
+        }
+    }
+
+    /// Port of Main._on_keyed_game_command: game-side dispatch of the prosign
+    /// commands the controller decoded into Effect::KeyCommand (audio ignores
+    /// them). The practice arms live in the controller; ether and the
+    /// Playing clear stay here.
+    fn on_game_command(&mut self, command: &str, now: f64, effects: &mut Vec<Effect>) {
+        if self.trace {
+            eprintln!(
+                "trace: game command '{command}' on {:?} at {now:.2}",
+                self.state.current_state
+            );
+        }
+        match self.state.current_state {
+            State::Practice => {
+                if let Some(dispatch) = self.controller.dispatch_practice_command(
+                    &mut self.state,
+                    &mut self.rhythm,
+                    command,
+                    now,
+                ) {
+                    effects.extend(dispatch);
+                } else if command == "ether" {
+                    self.toggle_ether();
+                }
+            }
+            _ => match command {
+                // Reference routes non-practice clear to clear_current_input.
+                "clear" => self.controller.clear_current_input(&mut self.state),
+                "ether" => self.toggle_ether(),
+                // Only "back" stays dropped: the reference abort path needs
+                // its abort_by_morse flag, which the port lacks.
+                _ => {}
+            },
+        }
+    }
+
     /// Port of Main._on_key_command and the per-screen handlers.
     fn on_key_command(&mut self, pattern: &str, now: f64) {
         if self.trace {
@@ -1071,10 +1125,7 @@ impl App {
                     self.menu_decoded.clear();
                     self.menu_last_element = -1.0;
                     if pattern == morse::AS {
-                        self.ether_on = !self.ether_on;
-                        if let Some(audio) = &self.audio {
-                            audio.set_ether(self.ether_on);
-                        }
+                        self.toggle_ether();
                     }
                     return;
                 }
@@ -1172,6 +1223,34 @@ impl App {
             eprintln!("trace: state {:?} at {now:.2}", self.state.current_state);
             self.trace_state = Some(self.state.current_state);
         }
+        // The E2E assertion surface (tools/e2e_practice_pi.py): mode,
+        // letter (masked until revealed in ear, as on screen), reveal flag,
+        // score, color. Reset off Practice so a re-entered session always
+        // emits its first line.
+        if self.trace && self.state.current_state == State::Practice {
+            let s = &self.state;
+            let letter = if s.practice_mode == "ear" && !s.practice_revealed {
+                "?"
+            } else {
+                s.practice_letter.as_str()
+            };
+            let line = format!(
+                "{}:{}:{}:{}:{}:{}",
+                s.practice_mode,
+                letter,
+                s.practice_revealed,
+                s.practice_completed,
+                s.practice_errors,
+                s.practice_letter_color
+            );
+            if self.trace_practice.as_deref() != Some(line.as_str()) {
+                eprintln!("trace: practice {line} at {now:.2}");
+                self.trace_practice = Some(line);
+            }
+        }
+        if self.state.current_state != State::Practice {
+            self.trace_practice = None;
+        }
         self.state.update_cursor(now);
         self.update_key_commands(now);
         self.update_license_select(now, delta);
@@ -1225,9 +1304,27 @@ impl App {
         if self.effect_queue.is_empty() {
             return;
         }
-        let effects = std::mem::take(&mut self.effect_queue);
+        let mut effects = std::mem::take(&mut self.effect_queue);
+        let now = get_time() as f64;
+        let commands: Vec<String> = effects
+            .iter()
+            .filter_map(|effect| match effect {
+                Effect::KeyCommand(command) => Some(command.clone()),
+                _ => None,
+            })
+            .collect();
+        for command in commands {
+            self.on_game_command(&command, now, &mut effects);
+        }
+        if self.trace {
+            for effect in &effects {
+                if let Effect::SetEther(on) = effect {
+                    eprintln!("trace: ether set {on}");
+                }
+            }
+        }
         if let Some(audio) = &mut self.audio {
-            audio.apply(&effects, get_time() as f64).await;
+            audio.apply(&effects, now).await;
         }
     }
 
