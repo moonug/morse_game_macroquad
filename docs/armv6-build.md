@@ -40,6 +40,12 @@ pixels, so golden screenshots always use the direct path.
   over UDP 5005 and asserts mode cycling, scoring and ear reveal from the
   trace; artifacts land in target/e2e-practice/.
 
+- `python3 tools/e2e_crt_pi.py` runs the CRT visual check against the Pi:
+  streams xwd framebuffer grabs (gzipped on the Pi, decoded to PNG on the
+  Mac) during an interactive UDP-driven run and captures the power-on,
+  idle tube, license stamp, signature and error-glitch moments into
+  target/e2e-crt/ for eyeball verdicts.
+
 - `MORSE_TRACE=1` logs state changes, decoded key commands and cache redraw
   times to stderr.
 - The game binds UDP 127.0.0.1:5005 for the key bridge. To drive it without

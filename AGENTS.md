@@ -40,3 +40,7 @@ Rust/Macroquad port of the Morse BBS game for Raspberry Pi 1B, using a Godot bui
 ## Practice E2E on the Pi
 
 `python3 tools/e2e_practice_pi.py` starts the game under Xorg with MORSE_TRACE=1, injects prosigns/letters over UDP 5005 and asserts mode cycling, scoring, ear reveal and ether save/restore from the trace; needs the ARMv6 binary at /tmp/morse-pi1 and the key bridge running; artifacts in `target/e2e-practice/`.
+
+## CRT visual check on the Pi
+
+`python3 tools/e2e_crt_pi.py` captures what the CRT tube shows during interactive play: streams gzipped xwd framebuffer grabs over ssh (decoded to PNG on the Mac, stdlib-only — this Mac's ImageMagick has no XWD delegate), drives the game over UDP 5005 through power-on, menu, stamp, signature and error-glitch moments; artifacts in `target/e2e-crt/`; verdicts are agent-eyeball, recorded in the story file.

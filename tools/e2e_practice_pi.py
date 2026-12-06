@@ -49,6 +49,7 @@ PROSIGN = {"BT": "-...-", "SK": "...-.-", "AR": ".-.-.", "HH": "........", "AS":
 # Runs on the Pi; one morse code per stdin line, "ok" per line on stdout.
 # Timings match /tmp/inject_start_pi.py: the UP datagram carries the element
 # duration, so decode does not depend on ssh latency.
+# Timing contract shared with tools/e2e_crt_pi.py — update both.
 INJECTOR = r"""
 import socket, sys, time
 s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
