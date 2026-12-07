@@ -107,6 +107,18 @@ void main() {
     gl_FragColor = col;
 }"#;
 
+/// Measurement-only (story-6b profile): MORSE_CRT_FLAT=1 swaps the tube
+/// shader for a plain texture blit through the SAME machinery (scene ->
+/// render target -> material quad), separating shader ALU cost from the
+/// pass machinery (FBO switch + fullscreen fetch) in the Pi A/B.
+const FLAT_FRAGMENT: &str = r#"#version 100
+precision mediump float;
+varying lowp vec2 uv;
+uniform sampler2D Texture;
+void main() {
+    gl_FragColor = texture2D(Texture, uv);
+}"#;
+
 pub struct Crt {
     material: Material,
     /// None: steady picture. Some((start, turning_off)): tube animation.
@@ -117,10 +129,15 @@ pub struct Crt {
 
 impl Crt {
     pub fn new(width: f32, height: f32) -> Option<Self> {
+        let fragment = if std::env::var_os("MORSE_CRT_FLAT").is_some() {
+            FLAT_FRAGMENT
+        } else {
+            FRAGMENT
+        };
         let material = match load_material(
             ShaderSource::Glsl {
                 vertex: VERTEX,
-                fragment: FRAGMENT,
+                fragment,
             },
             MaterialParams {
                 uniforms: vec![

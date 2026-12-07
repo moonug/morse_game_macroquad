@@ -10,7 +10,7 @@ use morse_pi1::egg::{EasterEgg, CODES as EASTER_EGG_CODES};
 use morse_pi1::input::{BridgeEvent, BridgeInput};
 use morse_pi1::metrics::{rss_bytes, FrameStats};
 use morse_pi1::morse;
-use morse_pi1::render::{sample_word, LicenseAnim, Renderer, SAMPLE_WPM};
+use morse_pi1::render::{sample_word, EggFrameKey, LicenseAnim, Renderer, SAMPLE_WPM};
 use morse_pi1::rhythm::Rhythm;
 use morse_pi1::scores::{HighScores, ScoreEntry};
 use morse_pi1::signature;
@@ -54,6 +54,12 @@ struct App {
     cache_key: String,
     crt: Option<Crt>,
     crt_target: RenderTarget,
+    /// Post-jump egg frames are cached here and re-shaded by the tube
+    /// while Renderer::egg_frame_key holds (the egg's textured fills into
+    /// the CRT target are the Pi 1B's slow path; a cache hit draws none).
+    /// Some iff the CRT exists — the cache is only read through the tube.
+    egg_cache: Option<RenderTarget>,
+    egg_cache_key: Option<EggFrameKey>,
     quitting: bool,
     first_scene_drawn: bool,
     audio_started: bool,
@@ -216,6 +222,13 @@ impl App {
         } else {
             None
         };
+        // The egg frame cache is only ever read through the tube (a cache
+        // hit requires crt_on), so it is allocated only with the CRT.
+        let egg_cache = crt.is_some().then(|| {
+            let target = render_target(args.width, args.height);
+            target.texture.set_filter(FilterMode::Nearest);
+            target
+        });
         if args.screenshot_crt {
             if crt.is_none() {
                 // A flat picture under a -crt name would pass as a tube
@@ -462,6 +475,8 @@ impl App {
             cache_key: String::new(),
             crt,
             crt_target,
+            egg_cache,
+            egg_cache_key: None,
             quitting: false,
             first_scene_drawn: false,
             audio_started: false,
@@ -1514,20 +1529,75 @@ impl App {
         }
         // Glow halos render into their own targets with camera switches;
         // like the stamp face they must run before any camera is set.
-        self.renderer.ensure_glow_halos(self.trace);
+        // Freshly rendered halos change what the egg draws, so any cached
+        // egg frame is stale.
+        if self.renderer.ensure_glow_halos(self.trace) {
+            self.egg_cache_key = None;
+        }
         // The egg is animated and opaque: draw it instead of the (cached)
         // menu while it plays (EasterEgg is a Control over the viewport).
         if self.egg.is_playing() {
             let started = Instant::now();
-            if crt_on {
-                self.set_crt_camera();
-            }
-            self.renderer.draw_easter_egg(&self.egg, get_time() as f64);
-            if crt_on {
-                self.finish_crt();
+            let now = get_time() as f64;
+            // Post-jump frames whose picture is fully described by the
+            // frame key come from the egg cache: bake on key change (at
+            // the pre-camera safe point, like redraw_cache), then let the
+            // tube re-shade the cached texture — a cache-hit frame draws
+            // no scene at all. MORSE_EGG_NO_CACHE forces the live path
+            // (A/B debugging, same pattern as MORSE_NO_CACHE).
+            // Computed once so the frame key and the drawn clock label
+            // cannot drift across a minute rollover.
+            let departed = morse_pi1::render::egg_departed_label();
+            let frame_key = if crt_on && std::env::var_os("MORSE_EGG_NO_CACHE").is_none() {
+                self.renderer.egg_frame_key(&self.egg, now, &departed)
+            } else {
+                None
+            };
+            match frame_key {
+                Some(key) => {
+                    // Some(key) requires crt_on, which requires the CRT —
+                    // and the egg cache is allocated with it.
+                    let egg_cache = self.egg_cache.as_ref().expect("egg cache with CRT");
+                    if self.egg_cache_key.as_ref() != Some(&key) {
+                        let width = self.renderer.width;
+                        let height = self.renderer.height;
+                        set_camera(&Camera2D {
+                            render_target: Some(egg_cache.clone()),
+                            zoom: vec2(2.0 / width, -2.0 / height),
+                            target: vec2(width / 2.0, height / 2.0),
+                            ..Default::default()
+                        });
+                        self.renderer.draw_easter_egg(&self.egg, now, &departed);
+                        set_default_camera();
+                        self.egg_cache_key = Some(key);
+                        if self.trace {
+                            eprintln!("trace: egg cache bake took {:?}", started.elapsed());
+                        }
+                    }
+                    let texture = egg_cache.texture.clone();
+                    self.finish_crt(&texture);
+                }
+                None => {
+                    self.egg_cache_key = None;
+                    if crt_on {
+                        self.set_crt_camera();
+                    }
+                    self.renderer.draw_easter_egg(&self.egg, now, &departed);
+                    if crt_on {
+                        let texture = self.crt_target.texture.clone();
+                        self.finish_crt(&texture);
+                    }
+                }
             }
             if self.trace {
-                eprintln!("trace: egg frame took {:?}", started.elapsed());
+                // t (seconds into the egg) buckets frames by phase for the
+                // story-6b profile: accel < ACCEL, then circuits+trails.
+                // Millisecond precision: cached-frame wall deltas are ~40ms.
+                eprintln!(
+                    "trace: egg frame took {:?} t={:.3}",
+                    started.elapsed(),
+                    self.egg.t(get_time() as f64)
+                );
             }
             return;
         }
@@ -1557,7 +1627,8 @@ impl App {
                 // re-rendered: the tube re-shades the texture it already
                 // holds, saving a fullscreen pass per frame on the Pi.
                 if crt_on && !dirty && !dynamic {
-                    self.finish_crt();
+                    let texture = self.crt_target.texture.clone();
+                    self.finish_crt(&texture);
                     return;
                 }
                 if crt_on {
@@ -1596,7 +1667,8 @@ impl App {
                     _ => {}
                 }
                 if crt_on {
-                    self.finish_crt();
+                    let texture = self.crt_target.texture.clone();
+                    self.finish_crt(&texture);
                 }
                 return;
             }
@@ -1606,7 +1678,8 @@ impl App {
         }
         self.draw_scene();
         if crt_on {
-            self.finish_crt();
+            let texture = self.crt_target.texture.clone();
+            self.finish_crt(&texture);
         }
     }
 
@@ -1632,12 +1705,15 @@ impl App {
         clear_background(BLACK);
     }
 
-    fn finish_crt(&mut self) {
+    /// Shade the given scene texture through the tube onto the screen.
+    /// Callers pass the CRT target normally, or the egg cache on cached
+    /// egg frames (same size, same Nearest filter).
+    fn finish_crt(&mut self, texture: &Texture2D) {
         set_default_camera();
         let now = get_time() as f64;
         let error_time = self.state.error_time;
         if let Some(crt) = self.crt.as_mut() {
-            crt.draw(&self.crt_target.texture, now, error_time);
+            crt.draw(texture, now, error_time);
         }
     }
 

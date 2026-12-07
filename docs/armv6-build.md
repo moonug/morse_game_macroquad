@@ -82,13 +82,35 @@ pixels, so golden screenshots always use the direct path.
   and quits. An unchanged static scene is not re-rendered — the tube
   re-shades the texture it already holds. Frame cost on the Pi 1B: ~34ms
   idle menu, ~61ms Playing (dynamic bars force a scene pass every frame),
-  ~108ms median easter egg — from the story-6 same-binary A/B on
+  easter egg 1.6ms CPU / 40ms wall median after the story-6b egg frame
+  cache (same-session baseline before it: 95.5ms CPU / 120ms wall; see
+  the frame-cost profile below). Story-6 same-binary A/B on
   2026-12-06 (MORSE_NO_HALO vs halo path): egg 169.8 -> 108.5ms median,
   Playing 60.8 vs 62.7ms (+3%, within run-to-run noise). The older ~52ms
   Playing / ~135ms egg figures came from earlier sessions under other
   conditions and are not comparable. The MORSE_TRACE egg/playing timings
   bracket the scene draw only, not the halo-render step at the frame top.
   MORSE_NO_CRT=1 disables the tube.
+- Frame-cost profile (story 6b, 2026-12-07, tools/profile_egg_pi.py —
+  same-binary env-toggle A/B on the Pi): the dominant Pi 1B cost is
+  TEXTURED FILL INTO A RENDER TARGET: ~21ns/px (~48Mpx/s) into an app
+  FBO vs ~3ns/px into the glamor window framebuffer, independent of the
+  sampled texture (plain vs render-target source, Nearest vs Linear) and
+  of shader complexity (a flat blit shader measures the same as the full
+  tube shader). The CRT pass machinery itself is ~free (tube over an
+  empty scene: 7.8ms CPU whole-frame); the egg's cost was its neon halos+
+  cores (~2.2Mpx of textured fill) drawn into the CRT target every
+  frame. Fixes follow the static screens' pattern: don't re-draw into
+  the target when the picture is unchanged. For the egg, the post-jump
+  picture is a pure function of Renderer::egg_frame_key (blink phases,
+  one-way reveals, the departed-clock label), so main.rs bakes it into
+  egg_cache on key change (~3 bakes/s, ~100ms CPU each) and the tube
+  re-shades the cached texture otherwise — cached egg frames draw no
+  scene. Same-binary A/B: egg median 95.5ms -> 1.6ms CPU and 120ms ->
+  40ms wall; 40ms is the 1920x1080 X present floor.
+  Egg A/B toggles: MORSE_EGG_NO_CACHE (live path),
+  MORSE_EGG_BLANK/_NO_NEON/_NO_TRAILS/_NO_FLUX/_NO_HALO_BLIT/_NO_CORE and
+  MORSE_CRT_FLAT (profile probes).
 - Neon glow renders via a shared halo atlas (Renderer::ensure_glow_halos):
   each (char, size) glow is pre-rendered once into a 1024x1024 render
   target (the 32-ring stack at full strength, composed coverage in rgb —

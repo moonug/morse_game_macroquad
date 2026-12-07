@@ -273,8 +273,59 @@ pub struct Renderer {
     /// Strength-rescaling blit material; None (shader compile failed)
     /// falls back to the original 33-draw stack.
     glow_material: Option<Material>,
+    /// Story-6b egg profile: measurement-only cost-center skips, env-gated
+    /// and read once at startup, so a same-binary Pi A/B can attribute the
+    /// egg frame time (MORSE_EGG_BLANK / _NO_NEON / _NO_TRAILS / _NO_FLUX).
+    egg_profile: EggProfile,
     pub offset_x: f32,
     pub offset_y: f32,
+}
+
+/// Identity of the egg's post-jump picture; see Renderer::egg_frame_key.
+#[derive(Clone, PartialEq, Eq)]
+pub struct EggFrameKey {
+    scott: bool,
+    roads: bool,
+    prompt: bool,
+    /// The exact LAST TIME DEPARTED string the frame shows.
+    departed: String,
+}
+
+/// The departed-clock label, computed once per frame by the caller and
+/// passed to both the frame key and the draw so they cannot drift apart
+/// across a minute rollover.
+pub fn egg_departed_label() -> String {
+    let now = OffsetDateTime::now_local().unwrap_or_else(|_| OffsetDateTime::now_utc());
+    format!("OCT 15 2026 {:02}:{:02}", now.hour(), now.minute())
+}
+
+// The circuits-phase visibility predicates, shared by the draw and the
+// frame key so the cached picture can never drift from a live draw.
+fn egg_scott_on(t: f64) -> bool {
+    t > 1.4 && (t * 2.5) as i64 % 4 != 3
+}
+
+fn egg_roads_on(t: f64) -> bool {
+    t > 2.4
+}
+
+fn egg_prompt_on(t: f64) -> bool {
+    t > egg::MIN_SHOW - egg::ACCEL && (t * 2.0) as i64 % 2 == 0
+}
+
+struct EggProfile {
+    /// Draw only the egg background: isolates CRT + frame overhead.
+    blank: bool,
+    /// Skip all egg neon text (halo + core).
+    no_neon: bool,
+    /// Skip the fire trails.
+    no_trails: bool,
+    /// Skip the flux capacitor animation.
+    no_flux: bool,
+    /// Skip only the halo blits (phase 1) of neon text.
+    no_halo_blit: bool,
+    /// Skip only the core glyphs (phase 2) of neon text.
+    no_core: bool,
 }
 
 impl Renderer {
@@ -338,6 +389,14 @@ impl Renderer {
                 )
                 .map_err(|err| eprintln!("glow: load_material failed: {err}; using draw stack"))
                 .ok()
+            },
+            egg_profile: EggProfile {
+                blank: std::env::var_os("MORSE_EGG_BLANK").is_some(),
+                no_neon: std::env::var_os("MORSE_EGG_NO_NEON").is_some(),
+                no_trails: std::env::var_os("MORSE_EGG_NO_TRAILS").is_some(),
+                no_flux: std::env::var_os("MORSE_EGG_NO_FLUX").is_some(),
+                no_halo_blit: std::env::var_os("MORSE_EGG_NO_HALO_BLIT").is_some(),
+                no_core: std::env::var_os("MORSE_EGG_NO_CORE").is_some(),
             },
         };
         renderer.recompute(width, height);
@@ -651,14 +710,21 @@ impl Renderer {
         let advance = self.advance(size);
         let left = center.x - text.chars().count() as f32 * advance / 2.0;
         let pos = |i: usize| vec2(left + (i as f32 + 0.5) * advance, center.y);
+        // The no_halo_blit/no_core skips are story-6b measurement toggles;
+        // they only bite in profile runs (env unset in normal play).
         if let Some(material) = &self.glow_material {
-            gl_use_material(material);
-            for (i, ch) in text.chars().enumerate() {
-                if ch != ' ' {
-                    self.neon_halo(pos(i), ch, size, style);
+            if !self.egg_profile.no_halo_blit {
+                gl_use_material(material);
+                for (i, ch) in text.chars().enumerate() {
+                    if ch != ' ' {
+                        self.neon_halo(pos(i), ch, size, style);
+                    }
                 }
+                gl_use_default_material();
             }
-            gl_use_default_material();
+        }
+        if self.egg_profile.no_core {
+            return;
         }
         for (i, ch) in text.chars().enumerate() {
             if ch != ' ' {
@@ -667,9 +733,32 @@ impl Renderer {
         }
     }
 
+    /// The egg picture during the post-jump window is a pure function of
+    /// this key (blink phases, one-way reveals, the departed-clock minute):
+    /// while the key holds, the cached frame is pixel-identical to a live
+    /// draw, so main.rs re-shades the cached texture instead of re-drawing
+    /// the scene (textured fills into a render target run ~7x slower than
+    /// into the window on the Pi 1B's V3D stack — the egg's real cost).
+    /// None while the frame is genuinely animated (accel, flash, trails)
+    /// or while halos the scene needs are still unrendered.
+    pub fn egg_frame_key(&self, egg: &EasterEgg, now: f64, departed: &str) -> Option<EggFrameKey> {
+        let t = egg.t(now) - egg::ACCEL;
+        if t < egg::TRAILS || !self.glow_pending.borrow().is_empty() {
+            return None;
+        }
+        Some(EggFrameKey {
+            scott: egg_scott_on(t),
+            roads: egg_roads_on(t),
+            prompt: egg_prompt_on(t),
+            departed: departed.to_string(),
+        })
+    }
+
     /// Port of EasterEgg.gd _draw: opaque over the menu — acceleration,
-    /// then time circuits + fire trails + the white jump flash.
-    pub fn draw_easter_egg(&self, egg: &EasterEgg, now: f64) {
+    /// then time circuits + fire trails + the white jump flash. `departed`
+    /// is the caller-computed egg_departed_label() for this frame (the
+    /// same value the frame key holds).
+    pub fn draw_easter_egg(&self, egg: &EasterEgg, now: f64, departed: &str) {
         draw_rectangle(
             0.0,
             0.0,
@@ -677,11 +766,14 @@ impl Renderer {
             self.height,
             rgba(config::colors::BACKGROUND),
         );
+        if self.egg_profile.blank {
+            return;
+        }
         let t = egg.t(now);
         if t < egg::ACCEL {
             self.egg_acceleration(egg, t);
         } else {
-            self.egg_time_circuits(t - egg::ACCEL);
+            self.egg_time_circuits(t - egg::ACCEL, departed);
             self.egg_trails(t - egg::ACCEL);
             let flash = 1.0 - (t - egg::ACCEL) / egg::FLASH;
             if flash > 0.0 {
@@ -705,6 +797,9 @@ impl Renderer {
     }
 
     fn egg_text(&self, row: f32, text: &str, scale: u16, color: Rgba, glow: Rgba, strength: f32) {
+        if self.egg_profile.no_neon {
+            return;
+        }
         self.draw_neon_text(
             vec2(self.egg_cx(), self.egg_row_y(row)),
             text,
@@ -730,12 +825,14 @@ impl Renderer {
             NEON_GLOW_ORANGE,
             1.0,
         );
-        self.egg_flux_capacitor(
-            vec2(self.egg_cx(), self.egg_row_y(17.0)),
-            self.char_h * 6.0,
-            t,
-            k,
-        );
+        if !self.egg_profile.no_flux {
+            self.egg_flux_capacitor(
+                vec2(self.egg_cx(), self.egg_row_y(17.0)),
+                self.char_h * 6.0,
+                t,
+                k,
+            );
+        }
         if (t * 3.0) as i64 % 2 == 0 {
             self.egg_text(
                 26.0,
@@ -798,9 +895,13 @@ impl Renderer {
     }
 
     /// The DeLorean dash display: we've just left 15.10.2026 for 26.10.1985.
-    fn egg_time_circuits(&self, t: f64) {
-        let now = OffsetDateTime::now_local().unwrap_or_else(|_| OffsetDateTime::now_utc());
-        let left_at = format!("OCT 15 2026 {:02}:{:02}", now.hour(), now.minute());
+    /// INVARIANT: every time-varying element in this phase must have a
+    /// field in EggFrameKey (and egg_frame_key must derive it from the
+    /// same inputs) — main.rs serves cached frames while the key holds,
+    /// so an unkeyed variation would freeze on screen. The departed
+    /// clock therefore arrives preformatted from the caller.
+    fn egg_time_circuits(&self, t: f64, departed: &str) {
+        let left_at = departed.to_string();
         let circuits = [
             (
                 "DESTINATION TIME",
@@ -823,10 +924,10 @@ impl Renderer {
                 self.egg_text(row + 1.6, label, 1, config::colors::HINT, *glow, 0.3);
             }
         }
-        if t > 1.4 && (t * 2.5) as i64 % 4 != 3 {
+        if egg_scott_on(t) {
             self.egg_text(18.0, "GREAT SCOTT!", 3, EGG_AMBER, NEON_GLOW_ORANGE, 1.0);
         }
-        if t > 2.4 {
+        if egg_roads_on(t) {
             self.egg_text(
                 22.0,
                 "ROADS? WHERE WE'RE GOING, WE DON'T NEED ROADS.",
@@ -836,7 +937,7 @@ impl Renderer {
                 0.4,
             );
         }
-        if t > egg::MIN_SHOW - egg::ACCEL && (t * 2.0) as i64 % 2 == 0 {
+        if egg_prompt_on(t) {
             self.egg_text(
                 self.rows as f32 - 3.0,
                 "PRESS ANY KEY TO RETURN TO 2026",
@@ -851,7 +952,7 @@ impl Renderer {
     /// Two fire trails burning across the screen where the DeLorean vanished.
     fn egg_trails(&self, t: f64) {
         let fade = 1.0 - t / egg::TRAILS;
-        if fade <= 0.0 {
+        if fade <= 0.0 || self.egg_profile.no_trails {
             return;
         }
         for y in [self.egg_row_y(25.0), self.egg_row_y(27.0)] {
@@ -2146,6 +2247,13 @@ impl Renderer {
     /// seen, atlas full, or the glow material failed to compile).
     fn neon_core(&self, center: Vec2, ch: char, size: u16, style: (Rgba, Rgba, f32)) {
         let (color, glow, strength) = style;
+        // Measurement (story 6b): cores-only runs draw the bare glyph —
+        // halos are never queued then, so the uncached fallback stack
+        // would otherwise pollute the profile.
+        if self.egg_profile.no_halo_blit {
+            self.draw_glyph_centered(center, ch, size, color);
+            return;
+        }
         let halo = if self.glow_material.is_some() {
             self.glow_halos.borrow().get(&(ch, size)).copied()
         } else {
@@ -2176,14 +2284,16 @@ impl Renderer {
     /// touching the target at all, so nothing — not even the one-time
     /// clear — happens until in-frame draws have queued a glyph (the
     /// font-atlas pitfall rules out text in targets before frame 1).
-    pub fn ensure_glow_halos(&self, trace: bool) {
+    /// Returns true when new halos were rendered (callers holding derived
+    /// caches — the egg frame cache — must invalidate them).
+    pub fn ensure_glow_halos(&self, trace: bool) -> bool {
         if self.glow_material.is_none() {
             // Fallback path caches nothing (MORSE_NO_HALO / shader failure).
-            return;
+            return false;
         }
         let pending = std::mem::take(&mut *self.glow_pending.borrow_mut());
         if pending.is_empty() {
-            return;
+            return false;
         }
         let size = GLOW_ATLAS_SIZE as f32;
         set_camera(&Camera2D {
@@ -2218,6 +2328,7 @@ impl Renderer {
                 self.glow_halos.borrow().len()
             );
         }
+        rendered > 0
     }
 
     /// The 32-ring glow of one glyph at full strength, shelf-packed into
