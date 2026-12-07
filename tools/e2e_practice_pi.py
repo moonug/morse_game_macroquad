@@ -195,7 +195,13 @@ def main():
 
     pi = Pi(args.host, args.user)
     log = keyer = None
+    kiosk_was_active = False
     try:
+        # Prior kiosk state, captured before anything can fail, so the
+        # finally restores exactly what it found.
+        kiosk_was_active = pi.ssh(
+            "systemctl is-active --quiet morse-game.service",
+            check=False).returncode == 0
         # Preflight: fail fast with a clear error, never a hang.
         if pi.ssh("true", check=False).returncode != 0:
             raise Fail(f"cannot reach {args.user}@{args.host} over ssh "
@@ -212,8 +218,13 @@ def main():
 
         # Fresh game under Xorg with tracing, detached from this ssh
         # session. The kiosk unit is stopped first so exactly one
-        # instance binds UDP 5005; finally starts the unit back.
-        pi.ssh("sudo systemctl stop morse-game.service", check=False)
+        # instance binds UDP 5005; finally restores its prior state.
+        if kiosk_was_active:
+            pi.ssh("sudo systemctl stop morse-game.service")
+            if pi.ssh("systemctl is-active --quiet morse-game.service",
+                      check=False).returncode == 0:
+                raise Fail("morse-game.service still active after stop — "
+                           "kiosk instance would race UDP 5005")
         pi.ssh(f"pkill -f '^{GAME}' 2>/dev/null; rm -f {GAME_LOG}; true")
         pi.ssh(f"setsid nohup env DISPLAY=:0 MORSE_TRACE=1 {GAME} "
                f"</dev/null >{GAME_LOG} 2>&1 & sleep 0.5; echo started")
@@ -322,9 +333,14 @@ def main():
         if log:
             log.stop()
         # Kill only the game we started; the key bridge stays up.
+        # Wait for the process to exit so it cannot still hold UDP 5005
+        # when the kiosk game starts back.
         pi.ssh(f"pkill -f '^{GAME}' 2>/dev/null; true", check=False)
-        # Restore the kiosk.
-        pi.ssh("sudo systemctl start morse-game.service", check=False)
+        pi.ssh("for i in $(seq 1 15); do pgrep -x morse-pi1 >/dev/null || "
+               "break; sleep 1; done; true", check=False)
+        # Restore the kiosk only if it was running before our stop.
+        if kiosk_was_active:
+            pi.ssh("sudo systemctl start morse-game.service", check=False)
 
 
 if __name__ == "__main__":

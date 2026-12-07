@@ -1,0 +1,23 @@
+[Unit]
+Description=Minimal Xorg session for morse1
+After=systemd-user-sessions.service
+ConditionPathExists=/dev/tty0
+
+[Service]
+Type=simple
+User=moonug
+Environment=HOME=/home/moonug
+WorkingDirectory=/home/moonug
+TTYPath=/dev/tty7
+TTYReset=yes
+TTYVHangup=yes
+TTYVTDisallocate=yes
+StandardInput=tty
+StandardOutput=journal
+StandardError=journal
+ExecStart=/usr/bin/startx -- :0 vt7
+Restart=on-failure
+RestartSec=3
+
+[Install]
+WantedBy=multi-user.target

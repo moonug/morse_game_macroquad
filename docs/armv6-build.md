@@ -26,7 +26,10 @@ audio thread, which otherwise leaves the game silent for the session.
 
 ## Deploy and kiosk autostart
 
-The kiosk binary lives persistently at `/home/moonug/morse-pi1/morse-pi1`
+The canonical kiosk deploy target is the Pi's wifi address
+`moonug@$MORSE_PI_HOST`; the ethernet address `$MORSE_PI_HOST` is the
+secondary/flaky path. The kiosk binary lives persistently at
+`/home/moonug/morse-pi1/morse-pi1`
 (`/tmp` is tmpfs and is wiped on reboot; a manual `/tmp/morse-pi1` run
 stays the dev flow). After the release build:
 
@@ -60,9 +63,13 @@ dependency:
   finishes initializing (cold glamor shader compiles); a client that
   creates its GL context in that window gets a corrupted font atlas
   (all text renders as boxes), so the probe also waits for
-  `GLX: Initialized` in `/var/log/Xorg.0.log`. `TimeoutStartSec=300`
+  `GLX: Initialized` in `/var/log/Xorg.0.log`. `TimeoutStartSec=600`
   bounds the poll; the menu is on screen ~4min after power-on on a
   Pi 1B, most of it waiting for the sound card and X GLX init.
+  `StartLimitIntervalSec=0` under `[Unit]`: a crash streak restarts
+  forever (RestartSec paces it) instead of exhausting the default
+  5-starts-per-10s burst and leaving the unit failed until a manual
+  reset.
 
 - `pi/xorg-kiosk.conf` — Xorg drop-in: `Option "AutoAddGPU" "off"`.
   The vc4/v3d GPU nodes appear ~2min into a Pi 1B boot (slow udev
@@ -70,6 +77,12 @@ dependency:
   (`modeset(G0)`), glamor re-registers its private keys and the server
   aborts on `dixRegisterPrivateKey` — taking the kiosk down with it.
   One display, so secondary GPU hotplug is disabled.
+
+- `pi/morse-xorg.service` — copy of the live Xorg unit
+  (`/etc/systemd/system/morse-xorg.service`), so the repo fully
+  reconstructs the kiosk; the game unit `Requires` it. The DRM-ordering
+  drop-in below is what keeps the unit file itself untouched at install
+  time.
 
 - `pi/morse-xorg-wait-for-drm.conf` — systemd drop-in for
   `morse-xorg.service` (the unit file itself stays untouched):
@@ -82,7 +95,8 @@ dependency:
 Install on a fresh Pi:
 
 ```sh
-scp pi/morse-bridge.service pi/morse-game.service moonug@$MORSE_PI_HOST:
+scp pi/morse-bridge.service pi/morse-game.service \
+    pi/morse-xorg.service moonug@$MORSE_PI_HOST:
 scp pi/xorg-kiosk.conf pi/morse-xorg-wait-for-drm.conf moonug@$MORSE_PI_HOST:
 ssh moonug@$MORSE_PI_HOST 'sudo mv ~/morse-*.service /etc/systemd/system/ \
     && sudo chown root:root /etc/systemd/system/morse-*.service \

@@ -13,6 +13,9 @@ ExecStartPre=/bin/sh -c 'until [ -r /dev/gpiochip0 ] && [ -w /dev/gpiochip0 ]; d
 ExecStart=/usr/bin/python3 /home/moonug/morse-pi1/key_bridge.py
 Restart=on-failure
 RestartSec=2
+# Same boot headroom as the game unit: the gpiochip0 access probe can
+# wait out a slow udev coldplug.
+TimeoutStartSec=300
 
 [Install]
 WantedBy=multi-user.target

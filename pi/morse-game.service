@@ -1,5 +1,8 @@
 [Unit]
 Description=Morse BBS game kiosk
+# Restart forever: a crash streak must not leave the kiosk down until
+# a manual reset (RestartSec paces the retries).
+StartLimitIntervalSec=0
 Requires=morse-bridge.service morse-xorg.service
 After=morse-bridge.service morse-xorg.service
 
@@ -30,8 +33,8 @@ ExecStart=/home/moonug/morse-pi1/morse-pi1
 Restart=on-failure
 RestartSec=3
 # Headroom for the ExecStartPre poll on a slow Pi 1B boot (X GLX
-# init alone can take ~2min with a cold shader cache).
-TimeoutStartSec=300
+# init plus the sound card can eat most of ~4min with cold caches).
+TimeoutStartSec=600
 
 [Install]
 WantedBy=multi-user.target

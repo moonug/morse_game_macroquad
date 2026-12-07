@@ -47,7 +47,10 @@ import time
 import zlib
 from pathlib import Path
 
-GAME = "/tmp/morse-pi1"
+# Persistent kiosk path (story 7): /tmp is tmpfs and is wiped
+# on reboot; deploy via tools/deploy_pi.sh. The manual /tmp flow stays
+# a dev-only path.
+GAME = "/home/moonug/morse-pi1/morse-pi1"
 GAME_LOG = "/tmp/morse-crt-e2e.log"
 STOP_FILE = "/dev/shm/crt_stop"
 CUR_FRAME = "/dev/shm/crt_cur.gz"
@@ -484,19 +487,26 @@ def main():
 
     pi = Pi(args.host, args.user)
     log = keyer = None
+    kiosk_was_active = False
     try:
+        # Prior kiosk state, captured before anything can fail, so the
+        # finally restores exactly what it found.
+        kiosk_was_active = pi.ssh(
+            "systemctl is-active --quiet morse-game.service",
+            check=False).returncode == 0
         # Preflight: fail fast with a clear error, never a hang.
         if pi.ssh("true", check=False).returncode != 0:
             raise Fail(f"cannot reach {args.user}@{args.host} over ssh "
                        "(BatchMode; check the host is up)")
         if pi.ssh("pgrep -f key_bridge.py", check=False).returncode != 0:
             raise Fail(f"key bridge not running on {args.host} "
-                       "(start: setsid nohup python3 key_bridge.py &)")
+                       "(start: sudo systemctl start morse-bridge.service)")
         if pi.ssh("pgrep -x Xorg", check=False).returncode != 0:
             raise Fail(f"Xorg not running on {args.host} (morse-xorg.service)")
         if pi.ssh(f"test -x {GAME}", check=False).returncode != 0:
-            raise Fail(f"{GAME} missing on {args.host} — "
-                       "build per docs/armv6-build.md and scp it over")
+            raise Fail(f"{GAME} missing on {args.host} — build per "
+                       "docs/armv6-build.md and deploy with "
+                       "tools/deploy_pi.sh")
         if pi.ssh("command -v xwd", check=False).returncode != 0:
             raise Fail(f"xwd missing on {args.host} — "
                        "sudo apt-get install -y x11-apps")
@@ -504,6 +514,14 @@ def main():
         # Fresh game under Xorg with tracing, detached from this ssh
         # session. The power-on grabber starts first so the tube's
         # switch-on cannot slip between launch and the first frame.
+        # The kiosk unit is stopped first so exactly one instance
+        # binds UDP 5005; finally restores its prior state.
+        if kiosk_was_active:
+            pi.ssh("sudo systemctl stop morse-game.service")
+            if pi.ssh("systemctl is-active --quiet morse-game.service",
+                      check=False).returncode == 0:
+                raise Fail("morse-game.service still active after stop — "
+                           "kiosk instance would race UDP 5005")
         pi.ssh(f"pkill -f '^{GAME}' 2>/dev/null; rm -f {GAME_LOG}; true")
         poweron = None
         if "poweron" in selected:
@@ -682,6 +700,9 @@ def main():
             log.stop()
         # Kill only the game we started; the key bridge stays up.
         pi.ssh(f"pkill -f '^{GAME}' 2>/dev/null; true", check=False)
+        # Restore the kiosk only if it was running before our stop.
+        if kiosk_was_active:
+            pi.ssh("sudo systemctl start morse-game.service", check=False)
 
 
 if __name__ == "__main__":
