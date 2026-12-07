@@ -37,9 +37,13 @@ Rust/Macroquad port of the Morse BBS game for Raspberry Pi 1B, using a Godot bui
 
 <!-- /bmad:context -->
 
+## Kiosk on the Pi
+
+Boot-time autostart lives in committed systemd units: `pi/morse-bridge.service`, `pi/morse-game.service`, `pi/morse-xorg.service` (+ the DRM-ordering drop-in and `xorg-kiosk.conf`). Install recipe and service management: `docs/armv6-build.md`. Deploy an ARMv6 build with `tools/deploy_pi.sh` (rsync to the persistent path, restarts only the game unit); the old `/tmp/morse-pi1` flow is dev-only.
+
 ## Practice E2E on the Pi
 
-`python3 tools/e2e_practice_pi.py` starts the game under Xorg with MORSE_TRACE=1, injects prosigns/letters over UDP 5005 and asserts mode cycling, scoring, ear reveal and ether save/restore from the trace; needs the ARMv6 binary at /tmp/morse-pi1 and the key bridge running; artifacts in `target/e2e-practice/`.
+`python3 tools/e2e_practice_pi.py` starts the game under Xorg with MORSE_TRACE=1, injects prosigns/letters over UDP 5005 and asserts mode cycling, scoring, ear reveal and ether save/restore from the trace; targets the kiosk binary at /home/moonug/morse-pi1/morse-pi1 (stops/restores `morse-game.service` around its run) and needs the key bridge running; artifacts in `target/e2e-practice/`.
 
 ## CRT visual check on the Pi
 
