@@ -1,0 +1,18 @@
+[Unit]
+Description=GPIO key bridge for the morse game (UDP 5005/5006)
+
+[Service]
+Type=simple
+User=moonug
+Environment=HOME=/home/moonug
+WorkingDirectory=/home/moonug/morse-pi1
+# gpiozero falls back to root-only /dev/mem when /dev/gpiochip0 is not
+# usable yet (udev creates the node before setting its permissions)
+# and the bridge dies - poll until moonug can actually open it.
+ExecStartPre=/bin/sh -c 'until [ -r /dev/gpiochip0 ] && [ -w /dev/gpiochip0 ]; do sleep 1; done'
+ExecStart=/usr/bin/python3 /home/moonug/morse-pi1/key_bridge.py
+Restart=on-failure
+RestartSec=2
+
+[Install]
+WantedBy=multi-user.target

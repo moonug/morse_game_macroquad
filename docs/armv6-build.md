@@ -24,6 +24,88 @@ ARM target produced `Illegal instruction` on the board.
 in Cargo.toml): ALSA underruns on the Pi 1B recover instead of panicking the
 audio thread, which otherwise leaves the game silent for the session.
 
+## Deploy and kiosk autostart
+
+The kiosk binary lives persistently at `/home/moonug/morse-pi1/morse-pi1`
+(`/tmp` is tmpfs and is wiped on reboot; a manual `/tmp/morse-pi1` run
+stays the dev flow). After the release build:
+
+```sh
+tools/deploy_pi.sh            # rsync --partial to a temp name, mv into
+                              # place, restart only morse-game.service
+```
+
+Autostart is two system units in `pi/` (system-wide, `User=moonug`,
+matching `morse-xorg.service`), enabled at boot with no network or SSH
+dependency:
+
+- `pi/morse-bridge.service` — `key_bridge.py` from `~/morse-pi1`,
+  `Restart=on-failure`, `RestartSec=2`. An `ExecStartPre` polls for
+  `/dev/gpiochip0`: without it gpiozero falls back to root-only
+  `/dev/mem` at boot and the bridge exits.
+- `pi/morse-game.service` — the persistent binary with `DISPLAY=:0`,
+  `Requires`/`After` both `morse-bridge.service` and `morse-xorg.service`,
+  `Restart=on-failure`, `RestartSec=3` (a crash loop is bounded). An
+  `ExecStartPre` polls until X actually accepts clients (`xset q`)
+  and a sound card is usable (`aplay -l` — `/proc/asound/card0`
+  appears ~90s before the card answers, so the proc entry is not a
+  valid signal) — `startx` under a `Type=simple` unit reports
+  "started" long before X accepts clients (early GLX clients crashed
+  this Xorg at boot, see `pi/xorg-kiosk.conf`), the bcm2835 cards
+  appear ~2min into a Pi 1B boot (starting earlier panics the audio
+  thread on "cannot find card '0'" and the tube never powers on),
+  and the DRI render node appears ~10s after X accepts clients
+  (starting earlier makes mesa fall back to llvmpipe: one frame takes
+  minutes at 1920x1080). X also answers clients ~2min before its GLX
+  finishes initializing (cold glamor shader compiles); a client that
+  creates its GL context in that window gets a corrupted font atlas
+  (all text renders as boxes), so the probe also waits for
+  `GLX: Initialized` in `/var/log/Xorg.0.log`. `TimeoutStartSec=300`
+  bounds the poll; the menu is on screen ~4min after power-on on a
+  Pi 1B, most of it waiting for the sound card and X GLX init.
+
+- `pi/xorg-kiosk.conf` — Xorg drop-in: `Option "AutoAddGPU" "off"`.
+  The vc4/v3d GPU nodes appear ~2min into a Pi 1B boot (slow udev
+  coldplug); Xorg hotplugs the late device as a secondary GPU
+  (`modeset(G0)`), glamor re-registers its private keys and the server
+  aborts on `dixRegisterPrivateKey` — taking the kiosk down with it.
+  One display, so secondary GPU hotplug is disabled.
+
+- `pi/morse-xorg-wait-for-drm.conf` — systemd drop-in for
+  `morse-xorg.service` (the unit file itself stays untouched):
+  `After`/`Wants` `dev-dri-card0.device` + `dev-dri-renderD128.device`.
+  Without it Xorg probes `/dev/dri/card0` before udev creates it,
+  falls back to fbdev ("Screen 0 is not DRI2 capable") and every GL
+  client degrades to swrast (~13s/frame at 1920x1080 — the "Xorg must
+  run with glamor" pitfall above, but caused by boot ordering).
+
+Install on a fresh Pi:
+
+```sh
+scp pi/morse-bridge.service pi/morse-game.service moonug@$MORSE_PI_HOST:
+scp pi/xorg-kiosk.conf pi/morse-xorg-wait-for-drm.conf moonug@$MORSE_PI_HOST:
+ssh moonug@$MORSE_PI_HOST 'sudo mv ~/morse-*.service /etc/systemd/system/ \
+    && sudo chown root:root /etc/systemd/system/morse-*.service \
+    && sudo chmod 644 /etc/systemd/system/morse-*.service \
+    && sudo mv ~/xorg-kiosk.conf /etc/X11/xorg.conf.d/99-morse-kiosk.conf \
+    && sudo chown root:root /etc/X11/xorg.conf.d/99-morse-kiosk.conf \
+    && sudo chmod 644 /etc/X11/xorg.conf.d/99-morse-kiosk.conf \
+    && sudo mkdir -p /etc/systemd/system/morse-xorg.service.d \
+    && sudo mv ~/morse-xorg-wait-for-drm.conf \
+        /etc/systemd/system/morse-xorg.service.d/wait-for-drm.conf \
+    && sudo chown root:root \
+        /etc/systemd/system/morse-xorg.service.d/wait-for-drm.conf \
+    && sudo chmod 644 \
+        /etc/systemd/system/morse-xorg.service.d/wait-for-drm.conf \
+    && sudo systemctl daemon-reload \
+    && sudo systemctl enable --now morse-bridge.service morse-game.service'
+```
+
+Manage with `systemctl status/restart morse-game.service` (sudo) and
+`journalctl -u morse-game.service`. `tools/e2e_practice_pi.py` stops the
+unit before its traced run and starts it back afterwards; it never
+touches the bridge or Xorg units.
+
 On the Pi, Xorg must run with glamor enabled (GPU). The stock
 `/usr/share/X11/xorg.conf.d/20-noglamor.conf` forces software rendering and
 drops the game to ~1 fps; with glamor on VC4 the menu renders at ~60 fps

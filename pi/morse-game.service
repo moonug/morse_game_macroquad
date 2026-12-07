@@ -1,0 +1,37 @@
+[Unit]
+Description=Morse BBS game kiosk
+Requires=morse-bridge.service morse-xorg.service
+After=morse-bridge.service morse-xorg.service
+
+[Service]
+Type=simple
+User=moonug
+Environment=HOME=/home/moonug
+Environment=DISPLAY=:0
+# Trace to the journal: state changes, audio init timings.
+Environment=MORSE_TRACE=1
+WorkingDirectory=/home/moonug/morse-pi1
+# startx (Type=simple) reports "started" long before the server accepts
+# clients (early GLX clients crashed this Xorg at boot -
+# dixRegisterPrivateKey assertion, see pi/xorg-kiosk.conf), and the
+# bcm2835 sound cards appear ~2min into a Pi 1B boot (without them
+# the audio thread panics on "cannot find card '0'" and the tube
+# never powers on; /proc/asound/card0 appears ~90s before the card
+# is usable, so probe with aplay -l, not the proc entry). The DRI
+# render node appears ~10s after X accepts clients; starting earlier
+# makes mesa fall back to llvmpipe and a single frame takes minutes.
+# X also answers clients before GLX finishes initializing (cold glamor
+# shader compiles take ~2min; a client creating its GL context in that
+# window ends up with a corrupted font atlas - all text renders as
+# boxes), so wait for "GLX: Initialized" in the Xorg log too. Poll
+# until all four are ready instead of crashing and bouncing.
+ExecStartPre=/bin/sh -c 'until DISPLAY=:0 xset q >/dev/null 2>&1 && aplay -l 2>/dev/null | grep -q "^card" && [ -e /dev/dri/renderD128 ] && grep -q "GLX: Initialized" /var/log/Xorg.0.log 2>/dev/null; do sleep 1; done'
+ExecStart=/home/moonug/morse-pi1/morse-pi1
+Restart=on-failure
+RestartSec=3
+# Headroom for the ExecStartPre poll on a slow Pi 1B boot (X GLX
+# init alone can take ~2min with a cold shader cache).
+TimeoutStartSec=300
+
+[Install]
+WantedBy=multi-user.target

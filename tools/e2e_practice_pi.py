@@ -32,7 +32,10 @@ import threading
 import time
 from pathlib import Path
 
-GAME = "/tmp/morse-pi1"
+# Persistent kiosk path (story 7): /tmp is tmpfs and is wiped on
+# reboot; deploy via tools/deploy_pi.sh. The manual /tmp flow stays a
+# dev-only path.
+GAME = "/home/moonug/morse-pi1/morse-pi1"
 GAME_LOG = "/tmp/morse-e2e.log"
 GAME_SHOT = "/tmp/morse-e2e-practice.png"
 
@@ -199,14 +202,18 @@ def main():
                        "(BatchMode; check the host is up)")
         if pi.ssh("pgrep -f key_bridge.py", check=False).returncode != 0:
             raise Fail(f"key bridge not running on {args.host} "
-                       "(start: setsid nohup python3 key_bridge.py &)")
+                       "(start: sudo systemctl start morse-bridge.service)")
         if pi.ssh("pgrep -x Xorg", check=False).returncode != 0:
             raise Fail(f"Xorg not running on {args.host} (morse-xorg.service)")
         if pi.ssh(f"test -x {GAME}", check=False).returncode != 0:
-            raise Fail(f"{GAME} missing on {args.host} — "
-                       "build per docs/armv6-build.md and scp it over")
+            raise Fail(f"{GAME} missing on {args.host} — build per "
+                       "docs/armv6-build.md and deploy with "
+                       "tools/deploy_pi.sh")
 
-        # Fresh game under Xorg with tracing, detached from this ssh session.
+        # Fresh game under Xorg with tracing, detached from this ssh
+        # session. The kiosk unit is stopped first so exactly one
+        # instance binds UDP 5005; finally starts the unit back.
+        pi.ssh("sudo systemctl stop morse-game.service", check=False)
         pi.ssh(f"pkill -f '^{GAME}' 2>/dev/null; rm -f {GAME_LOG}; true")
         pi.ssh(f"setsid nohup env DISPLAY=:0 MORSE_TRACE=1 {GAME} "
                f"</dev/null >{GAME_LOG} 2>&1 & sleep 0.5; echo started")
@@ -316,6 +323,8 @@ def main():
             log.stop()
         # Kill only the game we started; the key bridge stays up.
         pi.ssh(f"pkill -f '^{GAME}' 2>/dev/null; true", check=False)
+        # Restore the kiosk.
+        pi.ssh("sudo systemctl start morse-game.service", check=False)
 
 
 if __name__ == "__main__":
