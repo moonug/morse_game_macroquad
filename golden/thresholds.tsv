@@ -1,6 +1,8 @@
 # screen	size	rmse_max	ae_max  (baseline from README table +10%, rounded up; re-baseline is a deliberate edit); ae_max "-" = AE not gated (CRT rows)
 main	1024x768	1747	23473
 main	1280x720	1627	23429
+main-morse	1024x768	1628	23096
+main-morse	1280x720	1503	23001
 difficulty	1024x768	1866	26693
 difficulty	1280x720	1754	26888
 nickname	1024x768	1709	19530

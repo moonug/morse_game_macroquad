@@ -217,8 +217,6 @@ checksum = "b6d2cec3eae94f9f509c767b45932f1ada8350c4bdb85af2fcab4a3c14807981"
 [[package]]
 name = "macroquad"
 version = "0.4.15"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "41f7d60318b52b19e909db1f01c522977da28a5e515127a73ecd8b7488498edb"
 dependencies = [
  "fontdue",
  "glam",
@@ -292,6 +290,7 @@ dependencies = [
 name = "morse-pi1"
 version = "0.1.0"
 dependencies = [
+ "libc",
  "macroquad",
  "serde",
  "serde_json",

@@ -1,8 +1,10 @@
+pub mod atlas;
 pub mod audio;
 pub mod config;
 pub mod controller;
 pub mod crt;
 pub mod egg;
+pub mod ether;
 pub mod input;
 pub mod metrics;
 pub mod morse;
@@ -13,4 +15,5 @@ pub mod rng;
 pub mod scores;
 pub mod signature;
 pub mod state;
+pub mod tape;
 pub mod words;

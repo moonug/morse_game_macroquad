@@ -1,0 +1,69 @@
+
+[package]
+edition = "2021"
+name = "macroquad"
+version = "0.4.15"
+authors = ["not-fl3 <not.fl3@gmail.com>"]
+build = false
+autolib = false
+autobins = false
+autoexamples = false
+autotests = false
+autobenches = false
+description = """
+Simple and easy to use graphics library
+"""
+homepage = "https://github.com/not-fl3/macroquad"
+readme = "README.md"
+license = "MIT OR Apache-2.0"
+repository = "https://github.com/not-fl3/macroquad"
+
+[package.metadata.docs.rs]
+all-features = true
+
+[features]
+audio = ["quad-snd"]
+default = []
+glam-serde = ["glam/serde"]
+log-rs = ["log"]
+
+[lib]
+name = "macroquad"
+path = "src/lib.rs"
+
+[dependencies.backtrace]
+version = "0.3.60"
+optional = true
+
+[dependencies.fontdue]
+version = "0.9"
+
+[dependencies.glam]
+version = "0.27"
+features = ["scalar-math"]
+
+[dependencies.image]
+version = "0.24"
+features = [
+    "png",
+    "tga",
+]
+default-features = false
+
+[dependencies.log]
+version = "0.4"
+optional = true
+
+[dependencies.macroquad_macro]
+version = "0.1.8"
+
+[dependencies.miniquad]
+version = "=0.4.10"
+features = ["log-impl"]
+
+[dependencies.quad-rand]
+version = "0.2.3"
+
+[dependencies.quad-snd]
+version = "0.2"
+optional = true

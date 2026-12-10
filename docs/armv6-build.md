@@ -82,7 +82,27 @@ dependency:
   (`/etc/systemd/system/morse-xorg.service`), so the repo fully
   reconstructs the kiosk; the game unit `Requires` it. The DRM-ordering
   drop-in below is what keeps the unit file itself untouched at install
-  time.
+  time. The unit runs `startx`, whose session script is the Pi user's
+  `~/.xinitrc` (kept on the Pi, not in the repo):
+
+  ```sh
+  #!/bin/sh
+  xsetroot -solid black
+  xrandr --output HDMI-1 --mode 1920x1080 --rate 60 2>/dev/null || true
+  exec openbox
+  ```
+
+  openbox (installed with `apt-get install openbox`, ~30 MB) is required:
+  miniquad's fullscreen is only an EWMH hint, and with no window manager
+  the hint never engages — the game ran in a 1024x768 window on the
+  1920x1080 X screen with its geometry computed for the wrong size
+  (found in the 2026-12 acceptance; xwininfo showed the window only
+  reached 1920x1080 after openbox applied the hint). The game also
+  polls the screen size each frame and rebuilds its render targets,
+  layout and CRT quad when a WM resizes the window post-startup
+  (`App::resize_if_needed`), so the late EWMH resize no longer leaves a
+  misplaced picture. A bare `exec xterm` .xinitrc (the pre-openbox
+  version) works but keeps the windowed 1024x768 picture.
 
 - `pi/morse-xorg-wait-for-drm.conf` — systemd drop-in for
   `morse-xorg.service` (the unit file itself stays untouched):
@@ -140,10 +160,20 @@ pixels, so golden screenshots always use the direct path.
   streams xwd framebuffer grabs (gzipped on the Pi, decoded to PNG on the
   Mac) during an interactive UDP-driven run and captures the power-on,
   idle tube, license stamp, signature and error-glitch moments into
-  target/e2e-crt/ for eyeball verdicts.
+  target/e2e-crt/ for eyeball verdicts. The Pi's `xwd` needs special
+  handling (fixed in this tool's decoder, self-tested via `--selftest`):
+  the header says depth 24 but rows are 32-bit cells (bpl = width*4, BGRX),
+  ncolors claims 256 with the colormap TRAILING the pixels, and byte 0 of
+  the stream can be polluted if any command ran before xwd in the same ssh
+  line — pipe `xwd` alone. `tools/xwd32_to_png.py` is the standalone
+  variant of the same decoder for one-off grabs.
 
 - `MORSE_TRACE=1` logs state changes, decoded key commands and cache redraw
   times to stderr.
+- For fullscreen benchmarks, check `DISPLAY=:0 xrandr --query` and the
+  game's latest `resize screen` trace. The startup line can show the requested
+  window size before Openbox applies fullscreen. `Composite-1/FIXED_MODE`
+  can leave the game at 720x480 even when the capture requests 1920x1080.
 - The game binds UDP 127.0.0.1:5005 for the key bridge. To drive it without
   the GPIO key, send the same datagrams the bridge sends (`DOWN`,
   `UP <seconds>`); a reader thread timestamps arrivals, so injected or real

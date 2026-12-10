@@ -28,6 +28,7 @@ magick -size 256x64 xc:black "$tmp/selftest-crt-256x64.png"
 magick -size 256x64 xc:black "$tmp/actual-same.png"
 magick -size 256x64 xc:white "$tmp/actual-white.png"
 magick -size 256x64 xc:black -fill white -draw "rectangle 0,0 9,9" "$tmp/actual-slightly.png"
+magick -size 256x64 xc:black -fill '#010000' -draw 'point 240,20' "$tmp/actual-one-pixel.png"
 magick -size 128x64 xc:black "$tmp/actual-small.png"
 cp "$tmp/selftest-256x64.png" "$tmp/unknown-256x64.png"
 cp "$tmp/selftest-256x64.png" "$tmp/selftest-128x64.png" # misnamed: 256x64 pixels
@@ -51,6 +52,9 @@ run "unknown key with valid images" 2 "$compare" "$tmp/unknown-256x64.png" "$tmp
 run "missing thresholds file" 2 env GOLDEN_TSV="$tmp/no-such.tsv" "$compare" "$tmp/selftest-256x64.png" "$tmp/actual-same.png" "$tmp/d6.png"
 run "misnamed image size" 2 "$compare" "$tmp/selftest-128x64.png" "$tmp/actual-same.png" "$tmp/d7.png"
 run "ref/actual size mismatch" 2 "$compare" "$tmp/selftest-256x64.png" "$tmp/actual-small.png" "$tmp/d8.png"
+run "exact accepts identical pixels" 0 "$compare" "$tmp/selftest-256x64.png" "$tmp/actual-same.png" "$tmp/exact-same.png" --exact
+run "exact rejects a 1-bit change inside the old clock mask" 1 "$compare" "$tmp/selftest-256x64.png" "$tmp/actual-one-pixel.png" "$tmp/exact-diff.png" --exact
+run "exact rejects unequal size without cropping" 2 "$compare" "$tmp/selftest-256x64.png" "$tmp/actual-small.png" "$tmp/exact-size.png" --exact
 
 # compare stub that prints garbage instead of a metric value
 printf '#!/usr/bin/env bash\necho garbage\n' > "$tmp/bin/compare"

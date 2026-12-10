@@ -7,6 +7,7 @@ use morse_pi1::config;
 use morse_pi1::controller::{Effect, GameController};
 use morse_pi1::crt::Crt;
 use morse_pi1::egg::{EasterEgg, CODES as EASTER_EGG_CODES};
+use morse_pi1::ether::Ether;
 use morse_pi1::input::{BridgeEvent, BridgeInput};
 use morse_pi1::metrics::{rss_bytes, FrameStats};
 use morse_pi1::morse;
@@ -15,9 +16,9 @@ use morse_pi1::rhythm::Rhythm;
 use morse_pi1::scores::{HighScores, ScoreEntry};
 use morse_pi1::signature;
 use morse_pi1::state::{GameState, State, TransmissionEntry};
+use morse_pi1::tape::PaperTape;
 use morse_pi1::words::WordGenerator;
 use std::time::{Duration, Instant};
-use time::OffsetDateTime;
 
 struct Args {
     no_bridge: bool,
@@ -29,6 +30,12 @@ struct Args {
     height: u32,
     screen: String,
     interactive: bool,
+    /// Screenshot/golden only: seed the menu morse line as
+    /// "<decoded>|<sequence>" before the first frame (the main-morse pair).
+    seed_menu_morse: Option<String>,
+    /// Screenshot only: pin the tape mechanism's clock (reel angles,
+    /// speckle scroll) to the reference capture's tick (--tape-phase).
+    tape_phase: Option<f64>,
 }
 
 struct App {
@@ -41,9 +48,16 @@ struct App {
     words: WordGenerator,
     controller: GameController,
     key_down_since: Option<Instant>,
+    /// The event time (`at`) of the current press: with the bridge-measured
+    /// UP duration it yields the timing skew used by the key-precision
+    /// study (trace: key skew).
+    key_down_at: f64,
     stats: FrameStats,
     rss: Option<u64>,
     frames: u64,
+    /// app.frames at the last heartbeat: the kiosk fps reads the delta so
+    /// the counter itself is never reset.
+    heartbeat_frames: u64,
     started: Instant,
     frame_limit: Option<u64>,
     time_limit: Option<Duration>,
@@ -54,6 +68,13 @@ struct App {
     cache_key: String,
     crt: Option<Crt>,
     crt_target: RenderTarget,
+    /// Physical screen size the surfaces were built for. A WM applies
+    /// miniquad's EWMH fullscreen hint only after the window exists, so
+    /// the window can be resized post-startup; the loop polls and
+    /// rebuilds when the size changes (resize_if_needed).
+    screen_w: f32,
+    screen_h: f32,
+    fullscreen: bool,
     /// Post-jump egg frames are cached here and re-shaded by the tube
     /// while Renderer::egg_frame_key holds (the egg's textured fills into
     /// the CRT target are the Pi 1B's slow path; a cache hit draws none).
@@ -69,6 +90,10 @@ struct App {
     audio: Option<Audio>,
     effect_queue: Vec<Effect>,
     abort_armed_until: f64,
+    /// Which input armed the Playing abort: true = the key (SK prosign),
+    /// false = ESC. The confirming press must come from the same source
+    /// (Main.abort_by_morse / KEY_ABORT_CONFIRM_SECONDS).
+    abort_by_morse: bool,
     last_input: f64,
     menu_sequence: String,
     menu_last_element: f64,
@@ -85,9 +110,59 @@ struct App {
     key_command_state: Option<State>,
     press_state: Option<State>,
     ether_on: bool,
+    ether: Ether,
+    /// Last frame's ether/lamp dynamic key (see draw): the composite
+    /// redraws when it changes.
+    ether_key: String,
+    /// Last frame's menu selection: one composite on change, so the duty
+    /// sheet's ORDERS lines (composite-only) restamp (same pattern as
+    /// menu_morse_prev).
+    menu_sel_prev: usize,
+    /// Last minute seen by the composite: one extra composite on the flip
+    /// so the status-bar clock (composite-only) stays current.
+    clock_min_prev: i64,
+    /// Wall-clock anchors for the trace heartbeat and stall detector: a
+    /// main-loop stall (the 2026-12-08 freeze produced a 72-minute frame
+    /// gap with zero log output) becomes visible in the journal.
+    /// Screenshot-only tape clock override (see Args::tape_phase).
+    tape_phase: Option<f64>,
+    last_tick_at: Instant,
+    last_heartbeat_at: Instant,
+    /// One extra composite after the ether picture goes quiet, to clear
+    /// the previous frame's panel (same pattern as menu_morse_prev).
+    ether_prev: bool,
     trace: bool,
+    /// MORSE_TRACE=2: per-frame pacing lines (tick, blit, layer tooks).
+    deep_trace: bool,
+    /// MORSE_NO_PACE=1: skip the 16 ms pacing sleep (measurement A/B).
+    no_pace: bool,
+    /// MORSE_CRT_FULL=1: force the full composite every frame (A/B and
+    /// fallback for the incremental CRT path below).
+    crt_full: bool,
+    /// The CRT target holds a composed picture that only changes where
+    /// the dynamic layer draws (see the incremental composite in draw()).
+    /// True forces the next frame to re-lay the whole picture: state
+    /// entry, a cache rebuild or a resize invalidated it.
+    composite_dirty: bool,
+    composite_state: Option<State>,
+    /// Last-drawn content keys of the incremental composite's keyed
+    /// regions, per screen (cleared whenever the full composite re-lays
+    /// the picture - the next incremental frame re-keys everything).
+    live_keys: std::collections::HashMap<&'static str, String>,
+    /// MORSE_DUMP_CRT=path + MORSE_DUMP_CRT_AT=secs: dump the CRT target
+    /// once, when Practice is on screen past the mark (composite diffing).
+    dump_crt: Option<String>,
+    dump_crt_at: f64,
     trace_state: Option<State>,
     trace_practice: Option<String>,
+    /// The receiver's paper tape (port of PaperTape.gd): marks, labels and
+    /// the TX lamp drawn over the cached static tape while keying.
+    tape: PaperTape,
+    /// The screen the tape last saw: a change clears it (Main._place_tape).
+    tape_state: State,
+    /// One extra composite after the tape goes quiet, to clear the previous
+    /// frame's marks from the CRT target (same pattern as ether_prev).
+    tape_prev: bool,
     warm_queue: Vec<(char, u16)>,
 }
 
@@ -102,6 +177,8 @@ fn parse_args() -> Args {
         height: 768,
         screen: "main".to_string(),
         interactive: true,
+        seed_menu_morse: None,
+        tape_phase: None,
     };
     let mut iter = std::env::args().skip(1);
     while let Some(arg) = iter.next() {
@@ -139,6 +216,16 @@ fn parse_args() -> Args {
                 args.screen = iter.next().unwrap_or_else(|| "main".to_string());
                 args.interactive = false;
             }
+            "--tape-phase" => {
+                args.tape_phase = iter.next().and_then(|value| value.parse().ok());
+            }
+            "--seed-menu-morse" => {
+                args.seed_menu_morse = iter.next();
+                if args.seed_menu_morse.is_none() {
+                    eprintln!("--seed-menu-morse requires a 'decoded|sequence' value");
+                    std::process::exit(2);
+                }
+            }
             _ => {}
         }
     }
@@ -152,6 +239,12 @@ fn window_conf() -> Conf {
             window_title: "Morse BBS".to_string(),
             window_width: args.width as i32,
             window_height: args.height as i32,
+            // Interactive runs go fullscreen kiosk-style (the Pi's
+            // 1920x1080 X screen); MORSE_WINDOWED=1 keeps a windowed
+            // args-sized window for dev runs. Screenshot/golden modes
+            // pass --screen, so args.interactive is false there and the
+            // window keeps the exact golden size.
+            fullscreen: args.interactive && std::env::var_os("MORSE_WINDOWED").is_none(),
             high_dpi: false,
             platform: miniquad::conf::Platform {
                 // The Pi 1B's fkms vblank is flaky: when it stalls, a vsynced
@@ -168,12 +261,30 @@ fn window_conf() -> Conf {
 
 impl App {
     async fn new(args: Args) -> Self {
+        // Godot parity (Input.set_mouse_mode HIDDEN): no cursor on the
+        // kiosk; the X root default is a black X cross at screen center.
+        if args.interactive {
+            show_mouse(false);
+        }
         let font: Font = load_ttf_font_from_bytes(include_bytes!("../assets/fonts/terminal.ttf"))
             .expect("load terminal font");
         let paper = Texture2D::from_file_with_format(
             include_bytes!("../assets/images/paper_grain.png"),
             None,
         );
+        let tape = morse_pi1::render::TapeSheets {
+            reel: Texture2D::from_file_with_format(include_bytes!("../assets/tape/reel.png"), None),
+            roller: Texture2D::from_file_with_format(
+                include_bytes!("../assets/tape/roller.png"),
+                None,
+            ),
+            stylus: Texture2D::from_file_with_format(
+                include_bytes!("../assets/tape/stylus.png"),
+                None,
+            ),
+            lamp: Texture2D::from_file_with_format(include_bytes!("../assets/tape/lamp.png"), None),
+        };
+
         let wordmark = Texture2D::from_file_with_format(
             include_bytes!("../assets/images/donasdoshlo-wordmark.png"),
             None,
@@ -182,7 +293,15 @@ impl App {
             include_bytes!("../assets/images/donasdoshlo-qr.png"),
             None,
         );
-        for texture in [&paper, &wordmark, &qr] {
+        for texture in [
+            &paper,
+            &wordmark,
+            &qr,
+            &tape.reel,
+            &tape.roller,
+            &tape.stylus,
+            &tape.lamp,
+        ] {
             texture.set_filter(FilterMode::Nearest);
         }
         let bridge = if args.no_bridge {
@@ -191,6 +310,7 @@ impl App {
             BridgeInput::bind(5005).ok()
         };
         let mut state = GameState::new();
+        let mut words = WordGenerator::new();
         let mut scores = if args.interactive {
             HighScores::new(
                 data_path("high_scores.json"),
@@ -203,16 +323,35 @@ impl App {
         // single core the startup render burst starves the fresh ALSA thread
         // and quad-snd panics on the underrun.
         let audio = None;
-        let cache = render_target(args.width, args.height);
+        // Expand the logical canvas to fill widescreen. The stock Godot
+        // 4:3 window instead keeps its aspect ratio and adds side bars.
+        // Windowed and seeded captures keep the requested size.
+        let fullscreen = args.interactive && std::env::var_os("MORSE_WINDOWED").is_none();
+        let (width, height) = if fullscreen {
+            let (sw, sh) = (screen_width(), screen_height());
+            let scale = (sw / 1024.0).min(sh / 768.0);
+            ((sw / scale).round() as u32, (sh / scale).round() as u32)
+        } else {
+            (args.width, args.height)
+        };
+        // The tube's destination quad is in window pixels: the screen size
+        // in fullscreen, the (identical) logical size windowed.
+        let (screen_w, screen_h) = if fullscreen {
+            (screen_width(), screen_height())
+        } else {
+            (width as f32, height as f32)
+        };
+        let cache = render_target(width, height);
         cache.texture.set_filter(FilterMode::Nearest);
-        let crt_target = render_target(args.width, args.height);
-        crt_target.texture.set_filter(FilterMode::Nearest);
+        let crt_target = render_target(width, height);
+        // The Godot SubViewportContainer uses linear filtering at presentation.
+        crt_target.texture.set_filter(FilterMode::Linear);
         // The CRT tube exists in interactive mode and in --screenshot-crt
         // captures; plain screenshot/golden captures keep the direct,
         // unshaded picture. The screenshot tube is forced fully open (no
         // power animation) so frame 2 is already the steady tube look.
         let crt = if args.interactive || args.screenshot_crt {
-            let mut crt = Crt::new(args.width as f32, args.height as f32);
+            let mut crt = Crt::new(screen_w, screen_h);
             if args.screenshot_crt {
                 if let Some(tube) = crt.as_mut() {
                     tube.force_open();
@@ -222,11 +361,21 @@ impl App {
         } else {
             None
         };
+        if std::env::var_os("MORSE_TRACE").is_some() {
+            eprintln!(
+                "trace: startup screen {}x{} logical {}x{} crt {:?}",
+                screen_width(),
+                screen_height(),
+                width,
+                height,
+                crt.is_some()
+            );
+        }
         // The egg frame cache is only ever read through the tube (a cache
         // hit requires crt_on), so it is allocated only with the CRT.
         let egg_cache = crt.is_some().then(|| {
-            let target = render_target(args.width, args.height);
-            target.texture.set_filter(FilterMode::Nearest);
+            let target = render_target(width, height);
+            target.texture.set_filter(FilterMode::Linear);
             target
         });
         if args.screenshot_crt {
@@ -248,7 +397,6 @@ impl App {
                 state.nickname = "MOONUG".to_string();
                 state.mode = "words".to_string();
                 state.difficulty = "easy".to_string();
-                state.shift_end_time = OffsetDateTime::now_utc().unix_timestamp() as f64 - 3.0;
                 state.current_word = "CI".to_string();
                 state.letter_colors = vec!["white".to_string(), "white".to_string()];
                 state.current_letter_index = 0;
@@ -286,7 +434,7 @@ impl App {
                 state.practice_new_letter_time = -1.0;
                 state.speed_change_time = -1.0;
             }
-            "playing" => {
+            "playing" | "telegram" => {
                 state.current_state = State::Playing;
                 state.nickname = "MOONUG".to_string();
                 state.mode = "words".to_string();
@@ -314,6 +462,20 @@ impl App {
                     bonus: 0,
                     wpm: 0.0,
                 });
+                if args.screen == "telegram" {
+                    let telegram = morse_pi1::words::historic_telegrams().remove(0);
+                    words.telegram_words = telegram
+                        .text
+                        .split_whitespace()
+                        .map(str::to_owned)
+                        .collect();
+                    words.telegram_index = 1;
+                    state.current_word = words.telegram_words[1].clone();
+                    state.letter_colors = vec!["white".to_string(); state.current_word.len()];
+                    state.mode = "telegram".to_string();
+                    state.difficulty = "telegram".to_string();
+                    words.telegram = Some(telegram);
+                }
             }
             "ready" => {
                 state.current_state = State::Ready;
@@ -419,29 +581,44 @@ impl App {
                 args.screen
             ),
         }
+        // Golden seed for the main-morse pair: the decoded letters and the
+        // pending marks must be in place before the first screenshot frame.
+        let mut menu_decoded = String::new();
+        let mut menu_sequence = String::new();
+        let mut seeded_morse = false;
+        {
+            if let Some(seed) = &args.seed_menu_morse {
+                let mut parts = seed.splitn(2, '|');
+                menu_decoded = parts.next().unwrap_or_default().to_string();
+                menu_sequence = parts.next().unwrap_or_default().to_string();
+                seeded_morse = true;
+            }
+        }
+        let mut renderer =
+            Renderer::new(font, paper, tape, wordmark, qr, width as f32, height as f32);
+        // The panel base caches into a render target only where the scene
+        // already goes through one (the kiosk's cache+CRT composite and
+        // --screenshot-crt); the flat golden path draws it directly so
+        // alpha-blended pixels keep blending in sRGB, as the references.
+        renderer.ether_panel_cached = args.interactive || args.screenshot_crt;
         Self {
-            renderer: Renderer::new(
-                font,
-                paper,
-                wordmark,
-                qr,
-                args.width as f32,
-                args.height as f32,
-            ),
+            renderer,
             state,
             scores,
             bridge,
             last_bridge_packet: None,
             rhythm: Rhythm::new(),
-            words: WordGenerator::new(),
+            words,
             controller: GameController::new(7),
             key_down_since: None,
+            key_down_at: 0.0,
             audio,
             effect_queue: Vec::new(),
             abort_armed_until: 0.0,
+            abort_by_morse: false,
             last_input: get_time() as f64,
-            menu_sequence: String::new(),
-            menu_decoded: String::new(),
+            menu_sequence,
+            menu_decoded,
             menu_morse_prev: false,
             egg: EasterEgg::new(),
             card_lift: [1.0, 0.0, 0.0],
@@ -452,12 +629,48 @@ impl App {
             sign_start: -1.0,
             sign_path: Vec::new(),
             menu_last_element: -1.0,
-            key_command_state: None,
+            // A seeded morse line must survive the first sync: the screen
+            // counts as already synced when the seed is present.
+            key_command_state: if seeded_morse {
+                Some(State::MainMenu)
+            } else {
+                None
+            },
             press_state: None,
             ether_on: true,
+            // The golden/screenshot runs disable the ether like the
+            // reference capture harness (radio.enable_ether = false,
+            // rx_glow = 0), so the main goldens stay deterministic; the
+            // phrase pool arrives with audio init in interactive runs.
+            ether: Ether::new(Vec::new(), get_time() as f64, args.interactive),
+            ether_key: String::new(),
+            ether_prev: false,
+            menu_sel_prev: usize::MAX,
+            clock_min_prev: -1,
+            tape_phase: args.tape_phase,
+            last_tick_at: Instant::now(),
+            last_heartbeat_at: Instant::now(),
             trace: std::env::var_os("MORSE_TRACE").is_some(),
+            // The kiosk runs with MORSE_TRACE=1: one heartbeat per 5s must
+            // not flood the SD journal; the per-frame lines are opt-in.
+            no_pace: std::env::var_os("MORSE_NO_PACE").is_some(),
+            crt_full: std::env::var_os("MORSE_CRT_FULL").is_some(),
+            composite_dirty: true,
+            composite_state: None,
+            live_keys: std::collections::HashMap::new(),
+            dump_crt: std::env::var_os("MORSE_DUMP_CRT").map(|p| p.to_string_lossy().into_owned()),
+            dump_crt_at: std::env::var("MORSE_DUMP_CRT_AT")
+                .ok()
+                .and_then(|v| v.parse().ok())
+                .unwrap_or(60.0),
+            deep_trace: std::env::var_os("MORSE_TRACE")
+                .map(|v| v == "2")
+                .unwrap_or(false),
             trace_state: None,
             trace_practice: None,
+            tape: PaperTape::new(),
+            tape_state: State::MainMenu,
+            tape_prev: false,
             warm_queue: if args.interactive {
                 Renderer::font_atlas_warmup_list()
             } else {
@@ -466,6 +679,7 @@ impl App {
             stats: FrameStats::default(),
             rss: None,
             frames: 0,
+            heartbeat_frames: 0,
             started: Instant::now(),
             frame_limit: args.frames,
             time_limit: args.seconds.map(Duration::from_secs_f64),
@@ -475,6 +689,9 @@ impl App {
             cache_key: String::new(),
             crt,
             crt_target,
+            screen_w,
+            screen_h,
+            fullscreen,
             egg_cache,
             egg_cache_key: None,
             quitting: false,
@@ -484,6 +701,58 @@ impl App {
             powered_on: false,
             interactive: args.interactive,
             screen: args.screen,
+        }
+    }
+
+    /// A WM (openbox on the kiosk) may resize the window after startup:
+    /// miniquad's EWMH fullscreen is only a hint, applied after the window
+    /// exists. All size-derived surfaces are built once in App::new against
+    /// the then-current size, so poll the screen size each frame and
+    /// rebuild them when it changes. Windowed dev runs and golden runs
+    /// never resize: they skip the poll.
+    fn resize_if_needed(&mut self) {
+        if !self.interactive || !self.fullscreen {
+            return;
+        }
+        let (sw, sh) = (screen_width(), screen_height());
+        if sw == self.screen_w && sh == self.screen_h {
+            return;
+        }
+        self.screen_w = sw;
+        self.screen_h = sh;
+        // Use the same expanded canvas as App::new.
+        let scale = (sw / 1024.0).min(sh / 768.0);
+        let (width, height) = ((sw / scale).round() as u32, (sh / scale).round() as u32);
+        self.renderer.recompute(width as f32, height as f32);
+        self.cache = render_target(width, height);
+        self.cache.texture.set_filter(FilterMode::Nearest);
+        self.crt_target = render_target(width, height);
+        self.crt_target.texture.set_filter(FilterMode::Linear);
+        self.egg_cache = self.crt.is_some().then(|| {
+            let target = render_target(width, height);
+            target.texture.set_filter(FilterMode::Linear);
+            target
+        });
+        // The tube quad is sized in screen pixels; rebuild it, keeping the
+        // power state so a resize doesn't send the kiosk back to a dark tube.
+        let mut crt = Crt::new(sw, sh);
+        if let Some(tube) = crt.as_mut() {
+            if self.powered_on {
+                tube.power_on(get_time() as f64);
+            }
+        }
+        self.crt = crt;
+        // Force a full re-render next frame: an empty stored key never
+        // equals a real cache/ether key, and the *_prev flags add one
+        // extra composite so the old picture is cleared from the target.
+        self.cache_key = String::new();
+        self.ether_key = String::new();
+        self.menu_morse_prev = true;
+        self.ether_prev = true;
+        self.tape_prev = true;
+        self.egg_cache_key = None;
+        if self.trace {
+            eprintln!("trace: resize screen {sw}x{sh} logical {width}x{height}");
         }
     }
 
@@ -518,6 +787,22 @@ impl App {
                 }
                 BridgeEvent::Invalid(_) => {}
             }
+        }
+    }
+
+    /// Port of Main._request_abort: the second abort request from the
+    /// SAME source within the window ends the shift unsaved; a different
+    /// source re-arms instead of confirming (ESC cannot confirm a keyed
+    /// abort and vice versa).
+    fn request_abort(&mut self, by_morse: bool, now: f64) {
+        let (armed_until, confirmed) =
+            abort_step(self.abort_armed_until, self.abort_by_morse, by_morse, now);
+        self.abort_armed_until = armed_until;
+        if confirmed {
+            self.state
+                .change_state(State::MainMenu, &mut self.rhythm, now);
+        } else {
+            self.abort_by_morse = by_morse;
         }
     }
 
@@ -556,6 +841,7 @@ impl App {
             return;
         }
         self.key_down_since = Some(Instant::now());
+        self.key_down_at = at;
         self.last_input = at;
         if let Some(audio) = &self.audio {
             audio.set_key(true);
@@ -573,6 +859,13 @@ impl App {
             return;
         }
         self.press_state = Some(self.state.current_state);
+        // Main._key_signal: the tape follows the key on the play screens.
+        if matches!(
+            self.state.current_state,
+            State::Ready | State::Playing | State::Practice
+        ) {
+            self.tape.key(true, now);
+        }
         let effects = match self.state.current_state {
             State::Ready | State::Playing => {
                 self.controller
@@ -597,11 +890,29 @@ impl App {
             return;
         };
         let duration = bridge_duration.unwrap_or_else(|| started.elapsed().as_secs_f64());
+        // Key-precision study: the bridge measures the press itself, so the
+        // gap between the DOWN/UP datagram arrivals minus that duration is
+        // the timing skew the Python path adds (callback jitter under load).
+        // Collect `trace: key skew` lines and judge p95 before touching the
+        // input path.
+        if self.trace {
+            if let Some(bridge_duration) = bridge_duration {
+                let skew_ms = (at - self.key_down_at - bridge_duration) * 1000.0;
+                eprintln!("trace: key skew {skew_ms:.2}ms at {at:.2}");
+            }
+        }
         self.last_input = at;
         if let Some(audio) = &self.audio {
             audio.set_key(false);
         }
         let now = at;
+        // Main._key_signal(false) runs before the release routing.
+        if matches!(
+            self.state.current_state,
+            State::Ready | State::Playing | State::Practice
+        ) {
+            self.tape.key(false, now);
+        }
         // Drop the release when the screen changed mid-press (a menu letter
         // flushed by this press, or keyboard nav while the key was down).
         if self.press_state.take() != Some(self.state.current_state) {
@@ -955,15 +1266,7 @@ impl App {
             self.last_input = now;
             match state {
                 State::MainMenu => {}
-                State::Playing => {
-                    if now < self.abort_armed_until {
-                        self.abort_armed_until = 0.0;
-                        self.state
-                            .change_state(State::MainMenu, &mut self.rhythm, now);
-                    } else {
-                        self.abort_armed_until = now + ABORT_CONFIRM_SECONDS;
-                    }
-                }
+                State::Playing => self.request_abort(false, now),
                 State::Practice => {
                     let effects = self.controller.leave_practice();
                     self.effect_queue.extend(effects);
@@ -982,6 +1285,8 @@ impl App {
                 State::Practice => {
                     let effects = self.controller.toggle_practice_mode(&mut self.state);
                     self.effect_queue.extend(effects);
+                    // Main._practice_keydown TAB: the next mode feeds fresh paper.
+                    self.tape.clear();
                 }
                 _ => {}
             }
@@ -997,6 +1302,8 @@ impl App {
                 State::Practice => self.controller.clear_practice_input(&mut self.state),
                 _ => {}
             }
+            // Main._game_keydown / _practice_keydown: C drops the letter in progress.
+            self.tape.cancel_letter();
         }
         if is_key_pressed(KeyCode::L) && state == State::GameOver {
             self.last_input = now;
@@ -1108,14 +1415,17 @@ impl App {
         if !self.menu_sequence.is_empty() {
             self.flush_menu_letter(now);
         } else if idle >= MENU_MORSE_IDLE_CLEAR {
+            self.menu_decoded.clear();
             self.menu_last_element = -1.0;
         }
     }
 
-    /// Port of Main._toggle_ether (Radio.toggle_ether; the port has no
-    /// receptions to cut).
+    /// Port of Main._toggle_ether (Radio.toggle_ether): the ether's
+    /// enable flag flips, copying stops where it is (Main._cut_receptions)
+    /// and a sounding transmission is cut.
     fn toggle_ether(&mut self) {
         self.ether_on = !self.ether_on;
+        self.ether.set_enabled(self.ether_on, get_time() as f64);
         self.controller.sync_ether(self.ether_on);
         if self.trace {
             eprintln!(
@@ -1140,6 +1450,9 @@ impl App {
                 self.state.current_state
             );
         }
+        // Main._on_keyed_game_command: every game command first drops the
+        // letter in progress; "next" feeds fresh paper.
+        self.tape.cancel_letter();
         match self.state.current_state {
             State::Practice => {
                 if let Some(dispatch) = self.controller.dispatch_practice_command(
@@ -1149,6 +1462,9 @@ impl App {
                     now,
                 ) {
                     effects.extend(dispatch);
+                }
+                if command == "next" {
+                    self.tape.clear();
                 } else if command == "ether" {
                     self.toggle_ether();
                 }
@@ -1157,8 +1473,9 @@ impl App {
                 // Reference routes non-practice clear to clear_current_input.
                 "clear" => self.controller.clear_current_input(&mut self.state),
                 "ether" => self.toggle_ether(),
-                // Only "back" stays dropped: the reference abort path needs
-                // its abort_by_morse flag, which the port lacks.
+                // Main._on_keyed_game_command: SK ("back") in Playing arms
+                // the key abort; a second SK within the window confirms.
+                "back" => self.request_abort(true, now),
                 _ => {}
             },
         }
@@ -1270,11 +1587,56 @@ impl App {
     fn tick(&mut self) {
         let now = get_time() as f64;
         let delta = get_frame_time() as f64;
+        if self.trace {
+            let wall = Instant::now();
+            let gap = wall.duration_since(self.last_tick_at);
+            // Frame pacing: every frame logs the wall gap since the
+            // previous tick (swap + present + idle live inside this gap).
+            if self.deep_trace {
+                eprintln!(
+                    "trace: tick t={:.3} gap={:.4} state={:?}",
+                    self.started.elapsed().as_secs_f64(),
+                    gap.as_secs_f64(),
+                    self.state.current_state
+                );
+            }
+            if gap.as_secs_f64() > 2.0 {
+                // A main-loop stall: whatever blocked the loop, the gap
+                // and the screen it happened on land in the journal.
+                eprintln!(
+                    "trace: stall {:.1}s before frame on {:?}",
+                    gap.as_secs_f64(),
+                    self.state.current_state
+                );
+            }
+            self.last_tick_at = wall;
+            if wall.duration_since(self.last_heartbeat_at).as_secs_f64() >= 5.0 {
+                // Frame pacing from the loop's one monotonic frame counter
+                // (app.frames): read as a delta, never reset here —
+                // --frames, the screenshot frame and the warmup key off it,
+                // and the kiosk heartbeat must not shift them.
+                let window = wall.duration_since(self.last_heartbeat_at).as_secs_f64();
+                let fps = (self.frames - self.heartbeat_frames) as f64 / window;
+                self.heartbeat_frames = self.frames;
+                self.last_heartbeat_at = wall;
+                eprintln!(
+                    "trace: heartbeat state={:?} fps={fps:.1} uptime={:.1}s",
+                    self.state.current_state,
+                    self.started.elapsed().as_secs_f64()
+                );
+            }
+        }
         if std::env::var_os("MORSE_TRACE").is_some()
             && self.trace_state != Some(self.state.current_state)
         {
             eprintln!("trace: state {:?} at {now:.2}", self.state.current_state);
             self.trace_state = Some(self.state.current_state);
+        }
+        // Main._place_tape: fresh paper on each screen change (also drops a
+        // mark left held by a mid-press transition, like _on_input_state_changed).
+        if self.tape_state != self.state.current_state {
+            self.tape_state = self.state.current_state;
+            self.tape.clear();
         }
         // The E2E assertion surface (tools/e2e_practice_pi.py): mode,
         // letter (masked until revealed in ear, as on screen), reveal flag,
@@ -1348,8 +1710,16 @@ impl App {
             self.state
                 .change_state(State::MainMenu, &mut self.rhythm, now);
         }
+        // The ether: station scheduling always; the S-meter and the dial
+        // only on the menu (Main._update_s_meter), sampled inside update.
+        let menu = self.state.current_state == State::MainMenu;
+        let playing = matches!(self.state.current_state, State::Playing | State::Practice);
+        let egg_active = self.egg.is_playing();
+        self.ether
+            .update(now, delta, menu, playing, egg_active, self.trace);
         if let Some(audio) = &mut self.audio {
             audio.tick(now);
+            audio.set_hiss_volume(self.ether.hiss_volume_db(now, playing, egg_active));
         }
     }
 
@@ -1369,6 +1739,20 @@ impl App {
         for command in commands {
             self.on_game_command(&command, now, &mut effects);
         }
+        // Main._on_letter_decoded: the decoded letter prints under its marks.
+        for effect in &effects {
+            if let Effect::LetterDecoded { letter, correct } = effect {
+                self.tape.label(
+                    letter,
+                    if *correct {
+                        config::colors::CORRECT
+                    } else {
+                        config::colors::WRONG
+                    },
+                    now,
+                );
+            }
+        }
         if self.trace {
             for effect in &effects {
                 if let Effect::SetEther(on) = effect {
@@ -1385,72 +1769,21 @@ impl App {
     /// changes; shift_end redraws every frame (4.5s count-up animation).
     /// Returns None for the always-dynamic screens.
     fn cache_key(&self) -> Option<String> {
-        let minute = (get_time() / 60.0) as i64;
         let state = self.state.current_state;
-        let s = &self.state;
-        let dynamic = match state {
-            State::ShiftEnd => return None,
-            State::Playing => format!(
-                "{}:{}:{}:{}:{}:{}:{}:{}:{}",
-                s.current_word,
-                s.letter_colors.join(","),
-                s.current_letter_index,
-                s.words_completed,
-                s.total_errors,
-                s.streak_count,
-                s.bonus_time_received,
-                s.speed_wpm.round(),
-                s.transmission_log.len()
-            ),
-            State::Practice => format!(
-                "{}:{}:{}:{}:{}:{}:{}:{}:{}",
-                s.practice_mode,
-                s.practice_letter,
-                s.practice_letter_color,
-                s.practice_revealed,
-                s.practice_completed,
-                s.practice_errors,
-                s.practice_level,
-                s.practice_recent.iter().filter(|&&ok| ok).count(),
-                s.practice_recent.len()
-            ),
-            State::MainMenu => format!("{}:{}", s.selected_menu_index, self.bridge_online()),
-            State::DifficultySelect => {
-                if self.license_animating(get_time() as f64) {
-                    return None; // animating: redraw every frame
-                }
-                format!("{}", s.selected_difficulty_index)
-            }
-            State::NicknameInput => {
-                format!("{}:{}", s.nickname_input, self.scores.all_sessions().len())
-            }
-            State::Ready => format!(
-                "{}:{}:{}",
-                s.connection_phase, s.key_check_text, s.key_check_ok
-            ),
-            State::HighScores => format!(
-                "{}:{}:{}",
-                s.high_score_difficulty,
-                self.scores.all_sessions().len(),
-                s.nickname
-            ),
-            State::GameOver => format!(
-                "{}:{}:{}:{}:{}",
-                s.nickname,
-                s.words_completed,
-                s.total_errors,
-                s.previous_best,
-                s.transmission_log.len()
-            ),
-        };
+        let fields = cache_fields(state, &self.state, self.bridge_online())?;
         Some(format!(
-            "{:?}:{}x{}:{}:{}",
-            state, self.renderer.width as i32, self.renderer.height as i32, minute, dynamic
+            "{:?}:{}x{}:{}",
+            state, self.renderer.width as i32, self.renderer.height as i32, fields
         ))
     }
 
     fn redraw_cache(&mut self) {
         let started = Instant::now();
+        // The cache texture was rebuilt: the CRT target's untouched regions
+        // no longer match it, so the next composite must re-lay everything.
+        self.composite_dirty = true;
+        self.live_keys.clear();
+        let dump = std::env::var_os("MORSE_DUMP_CACHE").map(|p| p.to_string_lossy().into_owned());
         let width = self.renderer.width;
         let height = self.renderer.height;
         set_camera(&Camera2D {
@@ -1459,10 +1792,32 @@ impl App {
             target: vec2(width / 2.0, height / 2.0),
             ..Default::default()
         });
-        if self.interactive && self.state.current_state == State::Playing {
-            self.renderer.draw_playing_static(&self.state);
-        } else {
-            self.draw_scene();
+        match self.state.current_state {
+            State::Playing => {
+                self.renderer.draw_playing_static(&self.state);
+            }
+            State::Practice => {
+                self.renderer.draw_practice_static(&self.state);
+            }
+            State::MainMenu => self
+                .renderer
+                .draw_main_menu_static(&self.scores, self.bridge_online()),
+            State::DifficultySelect => {
+                self.renderer.draw_difficulty_static();
+            }
+            State::NicknameInput => {
+                self.renderer.draw_nickname_static(&self.state);
+            }
+            State::Ready => {
+                self.renderer.draw_ready_static(&self.state);
+            }
+            State::HighScores => {
+                self.renderer.draw_high_scores_static();
+            }
+            // GameOver has no dynamic overlay: the QSL card is fixed per
+            // entry, so the full draw is its own static layer.
+            State::GameOver => self.renderer.draw_game_over(&self.state, &self.scores),
+            State::ShiftEnd => self.draw_scene(),
         }
         set_default_camera();
         if self.trace {
@@ -1472,9 +1827,17 @@ impl App {
                 started.elapsed()
             );
         }
+        if let Some(path) = dump {
+            let mut image = self.cache.texture.get_texture_data();
+            for pixel in image.bytes.chunks_exact_mut(4) {
+                pixel[3] = 255;
+            }
+            image.export_png(&path);
+        }
     }
 
     fn draw_cached(&self) {
+        let blit_started = Instant::now();
         draw_texture_ex(
             &self.cache.texture,
             0.0,
@@ -1486,6 +1849,13 @@ impl App {
                 ..Default::default()
             },
         );
+        if self.deep_trace {
+            eprintln!(
+                "trace: blit t={:.3} took {:?}",
+                blit_started.elapsed().as_secs_f64(),
+                blit_started.elapsed()
+            );
+        }
     }
 
     /// Draw once into the cache target offscreen: rasterizes the font
@@ -1522,6 +1892,8 @@ impl App {
         // about at startup).
         let no_crt_env = std::env::var_os("MORSE_NO_CRT").is_some() && !self.screenshot_crt;
         let crt_on = (self.interactive || self.screenshot_crt) && self.crt.is_some() && !no_crt_env;
+        // Fullscreen still needs to scale the logical canvas with the tube off.
+        let compose = crt_on || self.fullscreen;
         // The stamp face renders into its own target with a camera switch;
         // do it before the CRT camera is set (first stamp frame only).
         if self.state.current_state == State::DifficultySelect && self.stamp_start >= 0.0 {
@@ -1533,6 +1905,25 @@ impl App {
         // egg frame is stale.
         if self.renderer.ensure_glow_halos(self.trace) {
             self.egg_cache_key = None;
+        }
+        // The ether monitor's static base bakes at this same pre-camera
+        // safe point. Not before the first scene draw: text into a render
+        // target that early corrupts the font atlas (observed pitfall).
+        // Only the main menu shows the monitor: baking on other screens is
+        // wasted work, and the mid-pass font-atlas upload the bake triggers
+        // can corrupt every later text draw in a CRT capture (observed on
+        // macOS: a whole --screenshot-crt screen with all glyphs missing).
+        // A fresh bake forces one composite below, so the panel never
+        // stays blank after the bake.
+        let ether_base_baked = self.first_scene_drawn
+            && self.state.current_state == State::MainMenu
+            && self.renderer.ensure_ether_panel_base(self.ether.glow);
+        let now = get_time() as f64;
+        let ether_paper_baked = self.first_scene_drawn
+            && self.state.current_state == State::MainMenu
+            && self.renderer.ensure_ether_paper(&self.ether, now);
+        if (ether_base_baked || ether_paper_baked) && self.trace {
+            eprintln!("trace: ether base baked {ether_base_baked} paper baked {ether_paper_baked}");
         }
         // The egg is animated and opaque: draw it instead of the (cached)
         // menu while it plays (EasterEgg is a Control over the viewport).
@@ -1570,22 +1961,22 @@ impl App {
                         self.renderer.draw_easter_egg(&self.egg, now, &departed);
                         set_default_camera();
                         self.egg_cache_key = Some(key);
-                        if self.trace {
+                        if self.deep_trace {
                             eprintln!("trace: egg cache bake took {:?}", started.elapsed());
                         }
                     }
                     let texture = egg_cache.texture.clone();
-                    self.finish_crt(&texture);
+                    self.present_scene(&texture, crt_on);
                 }
                 None => {
                     self.egg_cache_key = None;
-                    if crt_on {
+                    if compose {
                         self.set_crt_camera();
                     }
                     self.renderer.draw_easter_egg(&self.egg, now, &departed);
-                    if crt_on {
+                    if compose {
                         let texture = self.crt_target.texture.clone();
-                        self.finish_crt(&texture);
+                        self.present_scene(&texture, crt_on);
                     }
                 }
             }
@@ -1613,35 +2004,418 @@ impl App {
                     self.cache_key = key;
                     self.redraw_cache();
                 }
+                // A different screen starts a fresh composed picture.
+                if self.composite_state != Some(self.state.current_state) {
+                    self.composite_state = Some(self.state.current_state);
+                    self.composite_dirty = true;
+                    self.live_keys.clear();
+                }
                 // The menu morse line is drawn over the cache while keying;
                 // the frame it disappears needs one re-composite to clear.
                 let morse_active = is_key_command_screen(self.state.current_state)
                     && (!self.menu_sequence.is_empty() || !self.menu_decoded.is_empty());
+                // The ether monitor and the modem lamps are dynamic: the
+                // composite redraws when their picture changes (the menu
+                // frame key: needle, dial, marks, paper, lamps), plus one
+                // frame to clear the previous picture.
+                let now = get_time() as f64;
+                let tx = self.key_down_since.is_some();
+                let rx = self.ether.rx_active(now);
+                let mut ether_key = format!("{tx}:{rx}:");
+                match self.state.current_state {
+                    State::MainMenu => ether_key.push_str(&self.ether.menu_frame_key(now)),
+                    // The records table rides the composite trigger: one
+                    // redraw per TAB.
+                    State::HighScores => {
+                        ether_key.push_str(&self.state.high_score_difficulty);
+                    }
+                    State::DifficultySelect => {
+                        ether_key.push_str(&self.state.selected_difficulty_index.to_string());
+                    }
+                    _ => {}
+                }
+                let ether_active =
+                    ether_key != self.ether_key || ether_base_baked || ether_paper_baked;
+                self.ether_key = ether_key;
+                // The paper tape animates while the key is down or ink is on
+                // the paper; one extra frame after, to clear the CRT target.
+                let tape_width = (self.renderer.cols - 4) as f64 * self.renderer.char_w as f64;
+                let tape_active = self.tape.needs_frame(now, tape_width);
+                // The tape lives on the shift screens only; on menus it
+                // must not force a full composite every frame.
+                let tape_visible = matches!(
+                    self.state.current_state,
+                    State::Playing | State::Practice | State::Ready
+                );
+                // One composite on a menu-selection change: the duty
+                // sheet's ORDERS lines are composite-only and must restamp
+                // when the selection moves.
+                let menu_sel = self.state.selected_menu_index;
+                let menu_sel_changed = menu_sel != self.menu_sel_prev;
+                self.menu_sel_prev = menu_sel;
+                // One composite on the minute flip: the status-bar clock is
+                // composite-only and must restamp within a frame.
+                let clock_min = (get_time() / 60.0) as i64;
+                let clock_tick = clock_min != self.clock_min_prev;
+                self.clock_min_prev = clock_min;
                 let dynamic = matches!(
                     self.state.current_state,
-                    State::Playing | State::NicknameInput
+                    State::Playing | State::NicknameInput | State::Practice | State::Ready
                 ) || morse_active
-                    || self.menu_morse_prev;
+                    || (self.state.current_state == State::DifficultySelect
+                        && self.license_animating(now))
+                    || self.menu_morse_prev
+                    || ether_active
+                    || self.ether_prev
+                    || menu_sel_changed
+                    || clock_tick
+                    || (tape_visible && (tape_active || self.tape_prev));
                 self.menu_morse_prev = morse_active;
-                // With the CRT on, an unchanged static scene is not
-                // re-rendered: the tube re-shades the texture it already
-                // holds, saving a fullscreen pass per frame on the Pi.
-                if crt_on && !dirty && !dynamic {
+                self.ether_prev = ether_active;
+                self.tape_prev = tape_active;
+                // Present the existing canvas if the scene did not change.
+                if compose && !self.composite_dirty && !dynamic {
                     let texture = self.crt_target.texture.clone();
-                    self.finish_crt(&texture);
+                    self.present_scene(&texture, crt_on);
                     return;
                 }
-                if crt_on {
+                // Incremental CRT composite: the target keeps the composed
+                // picture; a frame restores only the rects whose dynamic
+                // content changed and redraws them (Godot's dynamic
+                // Control + last_dynamic_key). Time-driven regions (tape,
+                // ether needle, fuse bar, cursor, license cards,
+                // signing) redraw every frame; keyed regions only flip on
+                // their content key. MORSE_CRT_FULL=1, a cache rebuild,
+                // a resize or a screen change takes the full path below.
+                if compose && !self.crt_full && !self.composite_dirty {
+                    let now = get_time() as f64;
+                    let tx = self.key_down_since.is_some();
+                    let rx = self.ether.rx_active(now);
+                    self.set_crt_camera_keep();
+                    if self.deep_trace {
+                        eprintln!("trace: inc composite enter");
+                    }
+                    let mut handled = true;
+                    match self.state.current_state {
+                        State::Practice => {
+                            // Tape first: ink, specks, reels - live every frame.
+                            self.blit_cache_rect(self.renderer.tape_region_rect(12));
+                            self.renderer.draw_paper_tape_live(
+                                self.renderer.tape_rect(12),
+                                &self.tape,
+                                now,
+                            );
+                            let counters = self.renderer.practice_counters_text(&self.state);
+                            if self.region_changed("pr.counters", &counters) {
+                                self.blit_cache_rect(self.renderer.practice_counters_rect());
+                                self.renderer.draw_row(3, &counters, config::colors::TEXT);
+                            }
+                            let letter = format!(
+                                "{}|{}|{}|{}",
+                                self.state.practice_letter,
+                                self.state.practice_revealed,
+                                self.state.practice_letter_color,
+                                self.renderer.glow_generation()
+                            );
+                            if self.region_changed("pr.letter", &letter) {
+                                self.blit_cache_rect(self.renderer.practice_letter_rect());
+                                self.renderer.draw_practice_letter(6, &self.state);
+                            }
+                            let banner =
+                                self.renderer
+                                    .practice_banner(&self.state, &self.rhythm, now);
+                            if self.region_changed("pr.banner", &format!("{banner:?}")) {
+                                self.blit_cache_rect(self.renderer.banner_rect());
+                                if let Some((text, color)) = &banner {
+                                    self.renderer.draw_banner(text, *color);
+                                }
+                            }
+                            if self.region_changed("leds", &format!("{tx}|{rx}")) {
+                                if let Some(rect) = self.renderer.status_leds_rect() {
+                                    self.blit_cache_rect(rect);
+                                }
+                                self.renderer.draw_status_leds(tx, rx);
+                            }
+                            let clock = self.renderer.status_clock_text();
+                            if self.region_changed("clock", &clock) {
+                                self.blit_cache_rect(self.renderer.status_clock_rect());
+                                self.renderer.draw_status_clock();
+                            }
+                        }
+                        State::Playing => {
+                            // The fuse and tape move continuously. The panel,
+                            // header, word, log and banner redraw on change.
+                            self.blit_cache_rect(self.renderer.tape_region_rect(13));
+                            self.renderer.draw_paper_tape_live(
+                                self.renderer.tape_rect(13),
+                                &self.tape,
+                                now,
+                            );
+                            let panel = self.renderer.playing_panel_key(&self.state);
+                            if self.region_changed("pl.panel", &panel) {
+                                self.blit_cache_rect(self.renderer.playing_panel_rect());
+                                self.renderer.draw_playing_panel(&self.state);
+                            }
+                            self.blit_cache_rect(self.renderer.playing_fuse_rect());
+                            self.renderer.draw_playing_fuse(&self.state, now);
+                            let header = self.renderer.playing_header_key(&self.state, &self.words);
+                            let header_changed = self.region_changed("pl.header", &header);
+                            let word = self.renderer.playing_word_key(&self.state);
+                            let word_changed = self.region_changed("pl.word", &word);
+                            // The restore bands overlap; restore both before drawing either.
+                            if header_changed || word_changed {
+                                self.blit_cache_rect(self.renderer.playing_header_rect());
+                                self.blit_cache_rect(self.renderer.playing_word_rect());
+                                self.renderer.draw_playing_header(&self.state, &self.words);
+                                self.renderer.draw_playing_word(&self.state);
+                            }
+                            let log = self.renderer.playing_log_key(&self.state);
+                            if self.region_changed("pl.log", &log) {
+                                self.blit_cache_rect(self.renderer.playing_log_rect());
+                                self.renderer.draw_playing_log(&self.state, &self.words);
+                            }
+                            let abort = morse_pi1::render::AbortState {
+                                by_morse: self.abort_by_morse,
+                                armed_until: self.abort_armed_until,
+                            };
+                            let banner = self.renderer.playing_banner(
+                                &self.state,
+                                &self.rhythm,
+                                now,
+                                &abort,
+                                &self.scores,
+                                &self.words,
+                            );
+                            if self.region_changed("pl.banner", &format!("{banner:?}")) {
+                                self.blit_cache_rect(self.renderer.banner_rect());
+                                if let Some((text, color)) = &banner {
+                                    self.renderer.draw_banner(text, *color);
+                                }
+                            }
+                            if self.region_changed("leds", &format!("{tx}|{rx}")) {
+                                if let Some(rect) = self.renderer.status_leds_rect() {
+                                    self.blit_cache_rect(rect);
+                                }
+                                self.renderer.draw_status_leds(tx, rx);
+                            }
+                            let clock = self.renderer.status_clock_text();
+                            if self.region_changed("clock", &clock) {
+                                self.blit_cache_rect(self.renderer.status_clock_rect());
+                                self.renderer.draw_status_clock();
+                            }
+                        }
+                        State::Ready => {
+                            self.blit_cache_rect(self.renderer.tape_region_rect(12));
+                            self.renderer.draw_paper_tape_live(
+                                self.renderer.tape_rect(12),
+                                &self.tape,
+                                now,
+                            );
+                            let check = format!(
+                                "{}|{}",
+                                self.state.key_check_text, self.state.key_check_ok
+                            );
+                            if self.region_changed("rd.check", &check) {
+                                self.blit_cache_rect(self.renderer.ready_keycheck_rect());
+                                self.renderer.draw_ready_dynamic(&self.state);
+                            }
+                            if self.region_changed("leds", &format!("{tx}|{rx}")) {
+                                if let Some(rect) = self.renderer.status_leds_rect() {
+                                    self.blit_cache_rect(rect);
+                                }
+                                self.renderer.draw_status_leds(tx, rx);
+                            }
+                            let clock = self.renderer.status_clock_text();
+                            if self.region_changed("clock", &clock) {
+                                self.blit_cache_rect(self.renderer.status_clock_rect());
+                                self.renderer.draw_status_clock();
+                            }
+                        }
+                        State::MainMenu => {
+                            self.blit_cache_rect(self.renderer.ether_region_rect());
+                            self.renderer.draw_ether_monitor(&self.ether, now);
+                            if self.region_changed(
+                                "mm.morse",
+                                &format!("{}|{}", self.menu_decoded, self.menu_sequence),
+                            ) {
+                                self.blit_cache_rect(self.renderer.morse_row_rect(24));
+                                self.renderer.draw_menu_morse(
+                                    24,
+                                    &self.menu_decoded,
+                                    &self.menu_sequence,
+                                );
+                            }
+                            if self.region_changed(
+                                "mm.sel",
+                                &self.state.selected_menu_index.to_string(),
+                            ) {
+                                self.blit_cache_rect(self.renderer.menu_selection_rect());
+                                self.renderer.draw_menu_selection(&self.state);
+                            }
+                            if self.region_changed("leds", &format!("{tx}|{rx}")) {
+                                if let Some(rect) = self.renderer.status_leds_rect() {
+                                    self.blit_cache_rect(rect);
+                                }
+                                self.renderer.draw_status_leds(tx, rx);
+                            }
+                            let clock = self.renderer.status_clock_text();
+                            if self.region_changed("clock", &clock) {
+                                self.blit_cache_rect(self.renderer.status_clock_rect());
+                                self.renderer.draw_status_clock();
+                            }
+                        }
+                        State::HighScores => {
+                            let morse = format!("{}|{}", self.menu_decoded, self.menu_sequence);
+                            if self.region_changed("hs.morse", &morse) {
+                                self.blit_cache_rect(
+                                    self.renderer.morse_row_rect(self.renderer.rows - 5),
+                                );
+                                self.renderer.draw_menu_morse(
+                                    self.renderer.rows - 5,
+                                    &self.menu_decoded,
+                                    &self.menu_sequence,
+                                );
+                            }
+                            let sessions = self.scores.all_sessions();
+                            let table = format!(
+                                "{}|{}|{}",
+                                self.state.high_score_difficulty,
+                                sessions.len(),
+                                sessions
+                                    .last()
+                                    .map(|entry| entry.date.clone())
+                                    .unwrap_or_default()
+                            );
+                            if self.region_changed("hs.table", &table) {
+                                self.blit_cache_rect(self.renderer.high_scores_table_rect());
+                                self.renderer
+                                    .draw_high_scores_dynamic(&self.state, &self.scores);
+                            }
+                            if self.region_changed("leds", &format!("{tx}|{rx}")) {
+                                if let Some(rect) = self.renderer.status_leds_rect() {
+                                    self.blit_cache_rect(rect);
+                                }
+                                self.renderer.draw_status_leds(tx, rx);
+                            }
+                            let clock = self.renderer.status_clock_text();
+                            if self.region_changed("clock", &clock) {
+                                self.blit_cache_rect(self.renderer.status_clock_rect());
+                                self.renderer.draw_status_clock();
+                            }
+                        }
+                        State::NicknameInput => {
+                            // The whole license card lives: cursor blink,
+                            // typed callsign, renewal lines, signature.
+                            self.blit_cache_rect(self.renderer.nickname_card_rect());
+                            self.renderer
+                                .draw_nickname_dynamic(&self.state, &self.scores);
+                            self.renderer.draw_nickname_cursor(&self.state);
+                            let marks = self.menu_sequence.clone();
+                            if self.region_changed("nk.marks", &marks) {
+                                self.blit_cache_rect(self.renderer.nickname_marks_rect());
+                                self.renderer.draw_command_marks(
+                                    17,
+                                    self.renderer.rows - 6,
+                                    &self.menu_sequence,
+                                );
+                            }
+                            if self.sign_start >= 0.0 {
+                                self.draw_signing_overlay();
+                            }
+                            if self.region_changed("leds", &format!("{tx}|{rx}")) {
+                                if let Some(rect) = self.renderer.status_leds_rect() {
+                                    self.blit_cache_rect(rect);
+                                }
+                                self.renderer.draw_status_leds(tx, rx);
+                            }
+                            let clock = self.renderer.status_clock_text();
+                            if self.region_changed("clock", &clock) {
+                                self.blit_cache_rect(self.renderer.status_clock_rect());
+                                self.renderer.draw_status_clock();
+                            }
+                        }
+                        State::DifficultySelect => {
+                            // The cards live while the license animation
+                            // runs (lift, sample letter, stamp); a selection
+                            // flip redraws them once.
+                            let animating = self.license_animating(now);
+                            let anim = self.license_anim(now);
+                            let cards =
+                                format!("{}|{}", self.state.selected_difficulty_index, animating);
+                            if self.region_changed("df.cards", &cards) || animating {
+                                self.blit_cache_rect(self.renderer.difficulty_cards_rect());
+                                self.renderer.draw_difficulty_dynamic(&self.state, &anim);
+                            }
+                            let morse = format!("{}|{}", self.menu_decoded, self.menu_sequence);
+                            if self.region_changed("df.morse", &morse) {
+                                self.blit_cache_rect(
+                                    self.renderer.morse_row_rect(self.renderer.rows - 5),
+                                );
+                                self.renderer.draw_menu_morse(
+                                    self.renderer.rows - 5,
+                                    &self.menu_decoded,
+                                    &self.menu_sequence,
+                                );
+                            }
+                            if self.region_changed("leds", &format!("{tx}|{rx}")) {
+                                if let Some(rect) = self.renderer.status_leds_rect() {
+                                    self.blit_cache_rect(rect);
+                                }
+                                self.renderer.draw_status_leds(tx, rx);
+                            }
+                            let clock = self.renderer.status_clock_text();
+                            if self.region_changed("clock", &clock) {
+                                self.blit_cache_rect(self.renderer.status_clock_rect());
+                                self.renderer.draw_status_clock();
+                            }
+                        }
+                        _ => handled = false,
+                    }
+                    if handled {
+                        let texture = self.crt_target.texture.clone();
+                        self.present_scene(&texture, crt_on);
+                        return;
+                    }
+                }
+                if compose {
                     self.set_crt_camera();
                 }
                 self.draw_cached();
                 match self.state.current_state {
                     State::Playing => {
                         let started = Instant::now();
+                        let now = get_time() as f64;
                         self.renderer
-                            .draw_playing_dynamic(&self.state, get_time() as f64);
-                        if self.trace {
+                            .draw_playing_dynamic(&self.state, &self.words, now);
+                        // The transient banner queue (Main._banner): drawn
+                        // on the composite, which Playing redraws every frame.
+                        let abort = morse_pi1::render::AbortState {
+                            by_morse: self.abort_by_morse,
+                            armed_until: self.abort_armed_until,
+                        };
+                        if let Some((text, color)) = self.renderer.playing_banner(
+                            &self.state,
+                            &self.rhythm,
+                            now,
+                            &abort,
+                            &self.scores,
+                            &self.words,
+                        ) {
+                            self.renderer.draw_banner(&text, color);
+                        }
+                        if self.deep_trace {
                             eprintln!("trace: playing dynamic took {:?}", started.elapsed());
+                        }
+                    }
+                    // School: counters, the letter and the banner change on
+                    // key presses; the composite redraws them over the
+                    // cached static layer.
+                    State::Practice => {
+                        let started = Instant::now();
+                        self.renderer
+                            .draw_practice_dynamic(&self.state, &self.rhythm, now);
+                        if self.deep_trace {
+                            eprintln!("trace: practice dynamic took {:?}", started.elapsed());
                         }
                     }
                     // Nickname: marks only, no decoded (letters go into the
@@ -1655,31 +2429,82 @@ impl App {
                         );
                         self.draw_signing_overlay();
                     }
+                    // The living receiver: panel, lamps, menu morse line.
                     State::MainMenu => {
-                        self.renderer
-                            .draw_menu_morse(24, &self.menu_decoded, &self.menu_sequence)
+                        let started = Instant::now();
+                        self.renderer.draw_menu_dynamic(
+                            &self.ether,
+                            tx,
+                            &self.menu_decoded,
+                            &self.menu_sequence,
+                        );
+                        self.renderer.draw_menu_selection(&self.state);
+                        if self.deep_trace {
+                            eprintln!("trace: menu dynamic took {:?}", started.elapsed());
+                        }
                     }
-                    State::DifficultySelect | State::HighScores => self.renderer.draw_menu_morse(
-                        self.renderer.rows - 5,
-                        &self.menu_decoded,
-                        &self.menu_sequence,
-                    ),
+                    State::Ready => self.renderer.draw_ready_dynamic(&self.state),
+                    State::HighScores => {
+                        self.renderer.draw_menu_morse(
+                            self.renderer.rows - 5,
+                            &self.menu_decoded,
+                            &self.menu_sequence,
+                        );
+                        self.renderer
+                            .draw_high_scores_dynamic(&self.state, &self.scores);
+                    }
+                    State::DifficultySelect => {
+                        self.renderer.draw_menu_morse(
+                            self.renderer.rows - 5,
+                            &self.menu_decoded,
+                            &self.menu_sequence,
+                        );
+                        let anim = self.license_anim(now);
+                        self.renderer.draw_difficulty_dynamic(&self.state, &anim);
+                    }
                     _ => {}
                 }
-                if crt_on {
+                // A full composite needs the mechanism and dark TX lamp even with no marks.
+                if tape_visible {
+                    let row = if self.state.current_state == State::Playing {
+                        13
+                    } else {
+                        12
+                    };
+                    self.renderer.draw_paper_tape_live(
+                        self.renderer.tape_rect(row),
+                        &self.tape,
+                        now,
+                    );
+                }
+                // The modem lamps are dynamic on every screen (the menu arm
+                // drew them already); so is the status-bar clock.
+                if self.state.current_state != State::MainMenu {
+                    self.renderer.draw_status_leds(tx, rx);
+                }
+                self.renderer.draw_status_clock();
+                // The full composite laid down every region: the next
+                // frame goes incremental and re-keys every region (one
+                // idempotent re-redraw, then steady state).
+                self.live_keys.clear();
+                self.composite_dirty = false;
+                if self.deep_trace {
+                    eprintln!("trace: full composite laid down");
+                }
+                if compose {
                     let texture = self.crt_target.texture.clone();
-                    self.finish_crt(&texture);
+                    self.present_scene(&texture, crt_on);
                 }
                 return;
             }
         }
-        if crt_on {
+        if compose {
             self.set_crt_camera();
         }
         self.draw_scene();
-        if crt_on {
+        if compose {
             let texture = self.crt_target.texture.clone();
-            self.finish_crt(&texture);
+            self.present_scene(&texture, crt_on);
         }
     }
 
@@ -1694,6 +2519,16 @@ impl App {
     }
 
     fn set_crt_camera(&self) {
+        self.set_crt_camera_impl(true);
+    }
+
+    /// Point the camera at the CRT target WITHOUT clearing: the
+    /// incremental composite relies on untouched regions persisting.
+    fn set_crt_camera_keep(&self) {
+        self.set_crt_camera_impl(false);
+    }
+
+    fn set_crt_camera_impl(&self, clear: bool) {
         let width = self.renderer.width;
         let height = self.renderer.height;
         set_camera(&Camera2D {
@@ -1702,30 +2537,84 @@ impl App {
             target: vec2(width / 2.0, height / 2.0),
             ..Default::default()
         });
-        clear_background(BLACK);
+        if clear {
+            clear_background(BLACK);
+        }
     }
 
-    /// Shade the given scene texture through the tube onto the screen.
-    /// Callers pass the CRT target normally, or the egg cache on cached
-    /// egg frames (same size, same Nearest filter).
-    fn finish_crt(&mut self, texture: &Texture2D) {
+    fn present_scene(&mut self, texture: &Texture2D, crt_on: bool) {
+        let started = Instant::now();
         set_default_camera();
+        if !crt_on {
+            draw_texture_ex(
+                texture,
+                0.0,
+                0.0,
+                WHITE,
+                DrawTextureParams {
+                    dest_size: Some(vec2(self.screen_w, self.screen_h)),
+                    flip_y: true,
+                    ..Default::default()
+                },
+            );
+            return;
+        }
         let now = get_time() as f64;
         let error_time = self.state.error_time;
         if let Some(crt) = self.crt.as_mut() {
             crt.draw(texture, now, error_time);
         }
+        if self.deep_trace {
+            // Not a GPU time: the camera switch above submits the scene
+            // render pass, then the tube quad is queued for end_frame.
+            eprintln!("trace: finish_crt took {:?}", started.elapsed());
+        }
+    }
+
+    /// Restore one rect of the static cache into the CRT target.
+    fn blit_cache_rect(&self, rect: Rect) {
+        // The cache can contain translucent pixels. The full path blends
+        // them over black, not over the previous frame's paper or ink.
+        draw_rectangle(rect.x, rect.y, rect.w, rect.h, BLACK);
+        // flip_y + source: macroquad maps source y from the GL texture's
+        // bottom-left origin (render targets store the picture bottom-up),
+        // so the source band must be flipped in V as well - sy=0 with no
+        // source (the fullscreen draw_cached) hides this.
+        let source_y = self.renderer.height - rect.y - rect.h;
+        draw_texture_ex(
+            &self.cache.texture,
+            rect.x,
+            rect.y,
+            WHITE,
+            DrawTextureParams {
+                source: Some(Rect::new(rect.x, source_y, rect.w, rect.h)),
+                dest_size: Some(vec2(rect.w, rect.h)),
+                flip_y: true,
+                ..Default::default()
+            },
+        );
+    }
+
+    /// A keyed region needs its restore+redraw exactly when its content
+    /// key changed (Godot's last_dynamic_key predicate, one map per
+    /// screen). Records the new key.
+    fn region_changed(&mut self, id: &'static str, key: &str) -> bool {
+        let changed = self.live_keys.get(id).map(String::as_str) != Some(key);
+        if changed {
+            self.live_keys.insert(id, key.to_owned());
+        }
+        changed
     }
 
     fn draw_scene(&self) {
         if self.interactive {
             match self.state.current_state {
-                State::MainMenu => {
-                    self.renderer
-                        .draw_main_menu(&self.state, &self.scores, self.bridge_online());
-                    self.renderer
-                        .draw_menu_morse(24, &self.menu_decoded, &self.menu_sequence);
-                }
+                // The cache holds only the static layer; the panel and the
+                // lamps are composited over it each time the ether's frame
+                // key changes (see draw).
+                State::MainMenu => self
+                    .renderer
+                    .draw_main_menu_static(&self.scores, self.bridge_online()),
                 State::DifficultySelect => self
                     .renderer
                     .draw_difficulty_select(&self.state, &self.license_anim(get_time() as f64)),
@@ -1734,12 +2623,24 @@ impl App {
                     self.draw_signing_overlay();
                 }
                 State::Ready => self.renderer.draw_ready(&self.state),
-                State::Playing => self.renderer.draw_playing(&self.state),
-                State::Practice => self.renderer.draw_practice(&self.state),
+                State::Playing => self.renderer.draw_playing(&self.state, &self.words),
+                State::Practice => {
+                    self.renderer
+                        .draw_practice(&self.state, &self.rhythm, get_time() as f64)
+                }
                 State::HighScores => self.renderer.draw_high_scores(&self.state, &self.scores),
                 State::GameOver => self.renderer.draw_game_over(&self.state, &self.scores),
-                State::ShiftEnd => self.renderer.draw_shift_end(&self.state),
+                State::ShiftEnd => {
+                    self.draw_shift_end();
+                    // ShiftEnd bypasses the cache (every-frame redraw),
+                    // so the dynamic lamps come from here, not the composite.
+                    let now = get_time() as f64;
+                    self.renderer
+                        .draw_status_leds(self.key_down_since.is_some(), self.ether.rx_active(now));
+                    self.renderer.draw_status_clock();
+                }
             }
+            self.draw_tape_live(get_time() as f64);
             return;
         }
         match self.screen.as_str() {
@@ -1750,18 +2651,114 @@ impl App {
             "game_over" => self.renderer.draw_game_over(&self.state, &self.scores),
             "nickname" => self.renderer.draw_nickname_input(&self.state, &self.scores),
             "ready" => self.renderer.draw_ready(&self.state),
-            "playing" => self.renderer.draw_playing(&self.state),
-            "practice" => self.renderer.draw_practice(&self.state),
-            "shift_end" => self.renderer.draw_shift_end(&self.state),
-            _ => self
+            "playing" | "telegram" => self.renderer.draw_playing(&self.state, &self.words),
+            "practice" => self
                 .renderer
-                .draw_main_menu(&self.state, &self.scores, self.bridge_online()),
+                .draw_practice(&self.state, &self.rhythm, get_time() as f64),
+            "shift_end" => self.draw_shift_end(),
+            // The direct path draws the complete picture (static +
+            // dynamic) in one pass: no cache, no composite step. The
+            // ether sits at its disabled rest state here, matching the
+            // reference capture harness.
+            _ => self.renderer.draw_main_menu(
+                &self.state,
+                &self.scores,
+                self.bridge_online(),
+                &self.ether,
+                &self.menu_decoded,
+                &self.menu_sequence,
+            ),
         }
+        // The status-bar lamps (the bar's text is part of the static
+        // screen; draw_main_menu above already drew them).
+        if self.screen != "main" {
+            self.renderer.draw_status_leds(false, false);
+        }
+        self.draw_tape_live(get_time() as f64);
+        self.renderer.draw_status_clock();
+    }
+
+    fn draw_shift_end(&self) {
+        // Live state uses the game clock; seed captures at the reference's phase.
+        let elapsed = if self.interactive {
+            (get_time() - self.state.shift_end_time).max(0.0)
+        } else {
+            3.0
+        };
+        self.renderer
+            .draw_shift_end(&self.state, &self.words, elapsed);
+    }
+
+    /// The moving tape mechanism on the no-cache paths (screenshots):
+    /// the composite path draws it through draw()'s tape_active trigger.
+    fn draw_tape_live(&self, now: f64) {
+        let row = match self.state.current_state {
+            State::Practice | State::Ready => 12,
+            State::Playing => 13,
+            _ => return,
+        };
+        let now = self.tape_phase.unwrap_or(now);
+        self.renderer
+            .draw_paper_tape_live(self.renderer.tape_rect(row), &self.tape, now);
     }
 }
 
 const LONG_KEY_HOLD: f64 = 2.0;
 const MENU_MORSE_IDLE_CLEAR: f64 = 4.0;
+
+/// The per-state variable part of the cache key: exactly the fields the
+/// screen's static layer reads. Pure, so tests can hold the invariant
+/// "a per-press field never changes the cache key" — per-press state
+/// belongs to the composite overlay.
+fn cache_fields(state: State, s: &GameState, key_online: bool) -> Option<String> {
+    match state {
+        State::ShiftEnd => None,
+        State::Playing => {
+            // Static-only fields: the panel values, the word and the log
+            // lines are composite overlays now.
+            Some(format!(
+                "{}:{}",
+                s.nickname,
+                config::class_name(&s.difficulty)
+            ))
+        }
+        State::Practice => {
+            // Static-only fields: the counters, the letter and the banner
+            // windows are composite overlays now.
+            Some(format!("{}:{}", s.practice_mode, s.practice_level))
+        }
+        State::MainMenu => {
+            // Static-only: the ORDERS lines and the selected note are
+            // composite overlays now.
+            Some(format!("{key_online}"))
+        }
+        State::DifficultySelect => {
+            // Static-only: the cards are composite overlays (their
+            // animation rides the dynamic predicate in draw).
+            Some(String::new())
+        }
+        State::NicknameInput => {
+            // Static-only: the typed callsign and the renewal line are
+            // composite overlays now.
+            Some(config::class_name(&s.difficulty).to_string())
+        }
+        State::Ready => {
+            // Static-only: the key-check verdict line is a composite
+            // overlay now.
+            Some(format!("{}", s.connection_phase))
+        }
+        State::HighScores => {
+            // Static-only: the records table is a composite overlay (its
+            // changes ride the ether key in draw).
+            Some(String::new())
+        }
+        State::GameOver => {
+            // The QSL card is fixed per entry; returning flips the verdict
+            // text and must rebuild.
+            Some(format!("{}:{}", s.returning, s.nickname))
+        }
+    }
+}
 
 fn is_key_command_screen(state: State) -> bool {
     matches!(
@@ -1769,8 +2766,35 @@ fn is_key_command_screen(state: State) -> bool {
         State::MainMenu | State::DifficultySelect | State::NicknameInput | State::HighScores
     )
 }
+/// Port of Main._request_abort as a pure decision: returns the new armed
+/// window and whether this request CONFIRMED the abort (caller leaves the
+/// shift). A request from the other source inside the window re-arms with
+/// its own window instead of confirming.
+fn abort_step(
+    armed_until: f64,
+    armed_by_morse: bool,
+    request_by_morse: bool,
+    now: f64,
+) -> (f64, bool) {
+    if now < armed_until && armed_by_morse == request_by_morse {
+        return (0.0, true);
+    }
+    (
+        now + if request_by_morse {
+            KEY_ABORT_CONFIRM_SECONDS
+        } else {
+            ABORT_CONFIRM_SECONDS
+        },
+        false,
+    )
+}
+
 const QSL_KEY_DELAY: f64 = 1.0;
 const ABORT_CONFIRM_SECONDS: f64 = 2.5;
+/// The key abort (SK twice in Playing) holds the confirmation window much
+/// longer than ESC: keying the prosign again takes deliberate time
+/// (Main.KEY_ABORT_CONFIRM_SECONDS).
+const KEY_ABORT_CONFIRM_SECONDS: f64 = 10.0;
 const IDLE_RETURN_SECONDS: f64 = 90.0;
 const ALLOWED_NICK_CHARS: &str = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
 
@@ -1791,6 +2815,7 @@ async fn main() {
     let args = parse_args();
     let mut app = App::new(args).await;
     loop {
+        app.resize_if_needed();
         app.stats.record(get_frame_time() as f64);
         app.handle_bridge();
         if app.interactive {
@@ -1818,7 +2843,7 @@ async fn main() {
                             );
                         }
                     }
-                    AudioStep::Done(audio) => {
+                    AudioStep::Done(audio, phrases) => {
                         // Total init time, not this step's: Done carries no
                         // load of its own (the last load logged Loaded).
                         let total = init.elapsed();
@@ -1831,6 +2856,9 @@ async fn main() {
                         app.audio_started = true;
                         app.audio = audio;
                         app.audio_init = None;
+                        // The station pool: from here the ether schedules
+                        // transmissions (1-5s out, like Radio._ready).
+                        app.ether.arm_phrases(phrases, get_time() as f64);
                         if app.audio.is_none() {
                             eprintln!("audio init failed; continuing silent");
                         }
@@ -1851,6 +2879,7 @@ async fn main() {
                     audio.crt_on();
                 }
             }
+            let logic_started = Instant::now();
             app.handle_input();
             app.tick();
             // After tick: packets arriving during the warmup frame are
@@ -1863,11 +2892,29 @@ async fn main() {
                 app.renderer.ensure_stamp_face();
             }
             app.apply_effects().await;
+            if app.deep_trace {
+                eprintln!("trace: logic took {:?}", logic_started.elapsed());
+            }
         }
         let frame_start = Instant::now();
         app.draw();
+        if app.deep_trace {
+            eprintln!("trace: draw took {:?}", frame_start.elapsed());
+        }
         app.first_scene_drawn = true;
         app.frames += 1;
+        // CRT composite dump (see the fields' docs): one PNG once the
+        // mark is past, for incremental-vs-full diffing on any screen.
+        if let Some(path) = app.dump_crt.as_ref() {
+            if app.started.elapsed().as_secs_f64() >= app.dump_crt_at {
+                let mut image = app.crt_target.texture.get_texture_data();
+                for pixel in image.bytes.chunks_exact_mut(4) {
+                    pixel[3] = 255;
+                }
+                image.export_png(path);
+                app.dump_crt = None;
+            }
+        }
         // Golden runs (--frames) shoot at frame 2; timed interactive runs
         // (--seconds) shoot at exit so the final state is captured.
         if app.frames == 2 && app.time_limit.is_none() {
@@ -1900,10 +2947,137 @@ async fn main() {
         }
         // Vsync is off (see window_conf): pace to ~60 fps so the loop does
         // not busy-spin and starve the audio thread on the single-core Pi.
+        // MORSE_NO_PACE=1 (measurement A/B): skip the pacing sleep for the
+        // same frame content - it is inert whenever the frame already
+        // overruns the 16 ms budget.
         let elapsed = frame_start.elapsed();
-        if elapsed < Duration::from_millis(16) {
+        if !app.no_pace && elapsed < Duration::from_millis(16) {
             std::thread::sleep(Duration::from_millis(16) - elapsed);
         }
-        next_frame().await;
+        if app.deep_trace {
+            // Covers macroquad's end_frame: queued-pass submission, the
+            // final screen draw, commit_frame and the Linux glFlush +
+            // glFinish, then the event wait. The period (tick gap) minus
+            // the CPU timers above lands here.
+            let nf = Instant::now();
+            next_frame().await;
+            eprintln!("trace: next_frame took {:?}", nf.elapsed());
+        } else {
+            next_frame().await;
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn abort_arms_then_confirms_from_the_same_source() {
+        // ESC arms with its short window; a second ESC inside confirms.
+        let (until, confirmed) = abort_step(0.0, false, false, 100.0);
+        assert!(!confirmed);
+        assert_eq!(until, 100.0 + ABORT_CONFIRM_SECONDS);
+        let (until, confirmed) = abort_step(until, false, false, 101.0);
+        assert!(confirmed);
+        assert_eq!(until, 0.0);
+    }
+
+    #[test]
+    fn key_abort_holds_a_longer_window() {
+        let (until, confirmed) = abort_step(0.0, false, true, 100.0);
+        assert!(!confirmed);
+        assert_eq!(until, 100.0 + KEY_ABORT_CONFIRM_SECONDS);
+        assert!(until > 100.0 + ABORT_CONFIRM_SECONDS);
+    }
+
+    #[test]
+    fn abort_from_the_other_source_rearms_instead_of_confirming() {
+        // ESC arms; SK inside the window does NOT confirm — it re-arms as a
+        // key abort (Main._request_abort's abort_by_morse mismatch).
+        let (until, confirmed) = abort_step(0.0, false, false, 100.0);
+        assert!(!confirmed);
+        let (until, confirmed) = abort_step(until, false, true, 101.0);
+        assert!(!confirmed);
+        assert_eq!(until, 101.0 + KEY_ABORT_CONFIRM_SECONDS);
+    }
+
+    #[test]
+    fn abort_window_expiry_arms_again() {
+        // Past the window a request arms anew rather than confirming.
+        let (until, confirmed) = abort_step(105.0, false, false, 110.0);
+        assert!(!confirmed);
+        assert_eq!(until, 110.0 + ABORT_CONFIRM_SECONDS);
+    }
+
+    // The cache invariant: a field that changes per key press must never
+    // change the cache key (those fields are composite overlays); a field
+    // the static layer bakes must.
+    #[test]
+    fn cache_keys_ignore_per_press_fields() {
+        let key = |state: State, s: &GameState| cache_fields(state, s, true).unwrap();
+        let mut s = GameState::new();
+
+        let base = key(State::Practice, &s);
+        s.practice_letter = "X".into();
+        s.practice_letter_color = "red".into();
+        s.practice_revealed = false;
+        s.practice_completed += 1;
+        s.practice_errors += 1;
+        s.practice_recent.push(true);
+        s.speed_change_time = 5.0;
+        s.practice_new_letter_time = 5.0;
+        assert_eq!(key(State::Practice, &s), base, "practice per-press fields");
+        s.practice_level += 1;
+        assert_ne!(key(State::Practice, &s), base, "practice lesson level");
+
+        let mut s = GameState::new();
+        let base = key(State::Playing, &s);
+        s.current_word = "WORD".into();
+        s.letter_colors = vec!["red".into()];
+        s.current_letter_index = 1;
+        s.streak_count += 1;
+        s.bonus_time_received = 5.0;
+        s.speed_wpm = 15.0;
+        s.words_completed += 1;
+        s.total_errors += 1;
+        assert_eq!(key(State::Playing, &s), base, "playing per-press fields");
+
+        let mut s = GameState::new();
+        let base = key(State::MainMenu, &s);
+        s.selected_menu_index += 1;
+        assert_eq!(key(State::MainMenu, &s), base, "menu selection");
+
+        let mut s = GameState::new();
+        let base = key(State::Ready, &s);
+        s.key_check_text = "PARIS".into();
+        s.key_check_ok = !s.key_check_ok;
+        assert_eq!(key(State::Ready, &s), base, "ready key-check text");
+        s.connection_phase += 1;
+        assert_ne!(key(State::Ready, &s), base, "ready phase");
+
+        let mut s = GameState::new();
+        let base = key(State::NicknameInput, &s);
+        s.nickname_input = "N0CALL".into();
+        assert_eq!(key(State::NicknameInput, &s), base, "nickname input");
+
+        let mut s = GameState::new();
+        let base = key(State::DifficultySelect, &s);
+        s.selected_difficulty_index += 1;
+        assert_eq!(
+            key(State::DifficultySelect, &s),
+            base,
+            "difficulty selection"
+        );
+
+        let mut s = GameState::new();
+        let base = key(State::HighScores, &s);
+        s.high_score_difficulty = "hard".into();
+        assert_eq!(key(State::HighScores, &s), base, "high-score table");
+
+        let mut s = GameState::new();
+        let base = key(State::GameOver, &s);
+        s.returning = !s.returning;
+        assert_ne!(key(State::GameOver, &s), base, "game over returning");
     }
 }

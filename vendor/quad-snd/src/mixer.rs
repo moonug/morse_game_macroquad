@@ -2,11 +2,11 @@ use crate::{AudioContext, PlaySoundParams};
 
 use std::cell::Cell;
 use std::collections::HashMap;
-use std::sync::Arc;
 use std::sync::mpsc;
+use std::sync::Arc;
 
 enum AudioMessage {
-    AddSound(u32, Vec<f32>),
+    AddSound(u32, Arc<[f32]>),
     Play(u32, u32, bool, f32),
     Stop(u32),
     StopAll(u32),
@@ -77,7 +77,8 @@ impl MixerControl {
     pub fn load(&self, data: &[u8]) -> u32 {
         let sound_id = self.sound_id.get();
 
-        let samples = load_samples_from_file(data).unwrap();
+        // Copy into shared storage on the loader, not on the PCM deadline.
+        let samples = load_samples_from_file(data).unwrap().into();
 
         self.tx
             .send(crate::mixer::AudioMessage::AddSound(sound_id, samples))
@@ -153,7 +154,7 @@ impl Mixer {
         while let Ok(message) = self.rx.try_recv() {
             match message {
                 AudioMessage::AddSound(id, data) => {
-                    self.sounds.insert(id, data.into());
+                    self.sounds.insert(id, data);
                 }
                 AudioMessage::Play(sound_id, play_id, looped, volume) => {
                     if let Some(data) = self.sounds.get(&sound_id) {
@@ -210,16 +211,19 @@ impl Mixer {
 
         // Note: Doing manual iteration so we can remove sounds that finished playing
         let mut i = 0;
+        let len = buffer.len();
 
         while let Some(sound) = self.mixer_state.get_mut(i) {
             let volume = sound.volume;
-            let mut remainder = buffer.len();
+            let mut remainder = len;
 
             loop {
                 let samples = sound.get_samples(remainder);
 
-                for (b, s) in buffer.iter_mut().zip(samples) {
-                    *b += s * volume;
+                if volume != 0.0 {
+                    for (b, s) in buffer[len - remainder..].iter_mut().zip(samples) {
+                        *b += s * volume;
+                    }
                 }
 
                 remainder -= samples.len();
@@ -285,4 +289,39 @@ pub fn load_samples_from_file(bytes: &[u8]) -> Result<Vec<f32>, ()> {
     }
 
     Ok(frames)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn loop_wrap_fills_the_rest_of_the_buffer() {
+        let (builder, control) = Mixer::new();
+        let mut mixer = builder.build();
+        control.send(AudioMessage::AddSound(
+            0,
+            Arc::from([1.0, 1.0, 2.0, 2.0, 3.0, 3.0]),
+        ));
+        control.play(
+            0,
+            PlaySoundParams {
+                looped: true,
+                volume: 1.0,
+            },
+        );
+        let mut output = [0.0; 8];
+
+        mixer.fill_audio_buffer(&mut output, 4);
+        assert_eq!(output, [1.0, 1.0, 2.0, 2.0, 3.0, 3.0, 1.0, 1.0]);
+        mixer.fill_audio_buffer(&mut output, 4);
+        assert_eq!(output, [2.0, 2.0, 3.0, 3.0, 1.0, 1.0, 2.0, 2.0]);
+
+        control.set_volume_all(0, 0.0);
+        mixer.fill_audio_buffer(&mut output, 4);
+        assert_eq!(output, [0.0; 8]);
+        control.set_volume_all(0, 1.0);
+        mixer.fill_audio_buffer(&mut output, 4);
+        assert_eq!(output, [1.0, 1.0, 2.0, 2.0, 3.0, 3.0, 1.0, 1.0]);
+    }
 }

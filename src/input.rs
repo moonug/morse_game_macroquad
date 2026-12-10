@@ -4,6 +4,9 @@ use std::sync::mpsc;
 use std::thread;
 use std::time::Instant;
 
+#[cfg(target_os = "linux")]
+mod timestamp;
+
 #[derive(Debug, Clone, PartialEq)]
 pub enum BridgeEvent {
     Hello(String),
@@ -33,9 +36,9 @@ pub fn parse_packet(packet: &[u8]) -> BridgeEvent {
     }
 }
 
-/// A reader thread timestamps every datagram on arrival, so a slow frame
-/// (cache redraw on the Pi can take ~1s) does not compress the gaps between
-/// key events: poll() reports when each packet really arrived.
+/// A reader thread timestamps each datagram before the render loop polls
+/// it. On Linux the socket supplies the timestamp before scheduling the
+/// reader, so even a busy Pi preserves gaps between key events.
 pub struct BridgeInput {
     receiver: mpsc::Receiver<(Instant, BridgeEvent)>,
     #[cfg(test)]
@@ -51,14 +54,28 @@ impl BridgeInput {
         let socket = UdpSocket::bind(addr)?;
         #[cfg(test)]
         let local_addr = socket.local_addr()?;
+        #[cfg(target_os = "linux")]
+        let mut kernel_clock = timestamp::SocketClock::enable(&socket);
         let (sender, receiver) = mpsc::channel();
         thread::spawn(move || {
             let mut buf = [0_u8; 128];
-            while let Ok((len, _)) = socket.recv_from(&mut buf) {
-                if sender
-                    .send((Instant::now(), parse_packet(&buf[..len])))
-                    .is_err()
-                {
+            let mut last = None;
+            loop {
+                #[cfg(target_os = "linux")]
+                let result = match &mut kernel_clock {
+                    Some(clock) => clock.recv(&socket, &mut buf),
+                    None => socket.recv(&mut buf).map(|len| (len, Instant::now())),
+                };
+                #[cfg(not(target_os = "linux"))]
+                let result = socket.recv(&mut buf).map(|len| (len, Instant::now()));
+                let (len, at) = match result {
+                    Ok(packet) => packet,
+                    Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
+                    Err(_) => break,
+                };
+                let at = last.map_or(at, |prev: Instant| prev.max(at));
+                last = Some(at);
+                if sender.send((at, parse_packet(&buf[..len]))).is_err() {
                     break;
                 }
             }
@@ -122,6 +139,7 @@ mod tests {
         assert_eq!(events.len(), 2);
         assert_eq!(events[0].1, BridgeEvent::Down);
         assert_eq!(events[1].1, BridgeEvent::Up(0.25));
+        assert!(events[1].0 <= Instant::now());
         // Arrival timestamps preserve the real gap between datagrams.
         let gap = events[1].0.duration_since(events[0].0);
         assert!(gap >= Duration::from_millis(25), "gap {gap:?}");

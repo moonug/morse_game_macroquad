@@ -9,6 +9,13 @@ pub const NEEDLE_DEFLECTION: f64 = 0.6;
 pub const WORD_TIME_LIMIT: f64 = 10.0;
 pub const SHIFT_END_SECONDS: f64 = 4.5;
 pub const SHIFT_END_SKIP_AFTER: f64 = 1.5;
+/// Transient banner windows (Main.gd: LEVEL/SPEED/TELEGRAM/NEW_LETTER
+/// _BANNER_SECONDS). Used by the renderers and by the Practice cache key
+/// (a window expiring must force a cache rebuild).
+pub const LEVEL_BANNER_SECONDS: f64 = 3.0;
+pub const SPEED_BANNER_SECONDS: f64 = 2.5;
+pub const TELEGRAM_BANNER_SECONDS: f64 = 3.5;
+pub const NEW_LETTER_BANNER_SECONDS: f64 = 3.0;
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct DifficultySettings {

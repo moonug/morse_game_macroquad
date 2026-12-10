@@ -55,7 +55,9 @@ float hash(float n) {
 }
 
 void main() {
-    vec2 st = uv;
+    // Godot runs the effects in top-origin canvas coordinates. Only the
+    // texture sample uses bottom-origin GL render-target coordinates.
+    vec2 st = vec2(uv.x, 1.0 - uv.y);
     vec2 centered = st - 0.5;
     float dist2 = dot(centered, centered);
     st += centered * dist2 * curvature;
@@ -66,6 +68,7 @@ void main() {
     bool lit = outside.x == 0.0 && outside.y == 0.0;
     st = 0.5 + from_mid / open;
 
+#ifndef STEADY_TUBE
     if (glitch_intensity > 0.0) {
         float band = floor(st.y * 60.0);
         float jitter = hash(band + time_seconds * 37.0) - 0.5;
@@ -74,16 +77,22 @@ void main() {
         }
     }
 
+#endif
+    vec2 sample_uv = vec2(st.x, 1.0 - st.y);
+#ifndef STEADY_TUBE
     vec4 col;
     if (glitch_intensity > 0.05) {
         float shift = 0.004 * glitch_intensity;
-        col.r = texture2D(Texture, st + vec2(shift, 0.0)).r;
-        col.g = texture2D(Texture, st).g;
-        col.b = texture2D(Texture, st - vec2(shift, 0.0)).b;
-        col.a = texture2D(Texture, st).a;
+        col.r = texture2D(Texture, sample_uv + vec2(shift, 0.0)).r;
+        col.g = texture2D(Texture, sample_uv).g;
+        col.b = texture2D(Texture, sample_uv - vec2(shift, 0.0)).b;
+        col.a = texture2D(Texture, sample_uv).a;
     } else {
-        col = texture2D(Texture, st);
+        col = texture2D(Texture, sample_uv);
     }
+#else
+    vec4 col = texture2D(Texture, sample_uv);
+#endif
 
     float scan = sin(st.y * 800.0) * 0.5 + 0.5;
     col.rgb *= 1.0 - scanline_strength * (1.0 - scan);
@@ -98,11 +107,13 @@ void main() {
     if (!lit) {
         col.rgb = vec3(0.0);
     }
+#ifndef STEADY_TUBE
     if (power_glow > 0.0) {
         col.rgb = mix(col.rgb, vec3(1.0, 0.98, 0.92), lit ? power_glow : 0.0);
         float halo = exp(-length(outside) * 70.0) * power_glow * 0.7;
         col.rgb += vec3(0.85, 0.9, 1.0) * (lit ? 0.0 : halo);
     }
+#endif
 
     gl_FragColor = col;
 }"#;
@@ -121,6 +132,7 @@ void main() {
 
 pub struct Crt {
     material: Material,
+    steady: Option<Material>,
     /// None: steady picture. Some((start, turning_off)): tube animation.
     anim: Option<(f64, bool)>,
     width: f32,
@@ -129,38 +141,51 @@ pub struct Crt {
 
 impl Crt {
     pub fn new(width: f32, height: f32) -> Option<Self> {
-        let fragment = if std::env::var_os("MORSE_CRT_FLAT").is_some() {
-            FLAT_FRAGMENT
-        } else {
-            FRAGMENT
+        let flat = std::env::var_os("MORSE_CRT_FLAT").is_some();
+        let load = |fragment: &str| {
+            load_material(
+                ShaderSource::Glsl {
+                    vertex: VERTEX,
+                    fragment,
+                },
+                MaterialParams {
+                    uniforms: vec![
+                        UniformDesc::new("scanline_strength", UniformType::Float1),
+                        UniformDesc::new("vignette_strength", UniformType::Float1),
+                        UniformDesc::new("curvature", UniformType::Float1),
+                        UniformDesc::new("glitch_intensity", UniformType::Float1),
+                        UniformDesc::new("time_seconds", UniformType::Float1),
+                        UniformDesc::new("power_x", UniformType::Float1),
+                        UniformDesc::new("power_y", UniformType::Float1),
+                        UniformDesc::new("power_glow", UniformType::Float1),
+                    ],
+                    ..Default::default()
+                },
+            )
         };
-        let material = match load_material(
-            ShaderSource::Glsl {
-                vertex: VERTEX,
-                fragment,
-            },
-            MaterialParams {
-                uniforms: vec![
-                    UniformDesc::new("scanline_strength", UniformType::Float1),
-                    UniformDesc::new("vignette_strength", UniformType::Float1),
-                    UniformDesc::new("curvature", UniformType::Float1),
-                    UniformDesc::new("glitch_intensity", UniformType::Float1),
-                    UniformDesc::new("time_seconds", UniformType::Float1),
-                    UniformDesc::new("power_x", UniformType::Float1),
-                    UniformDesc::new("power_y", UniformType::Float1),
-                    UniformDesc::new("power_glow", UniformType::Float1),
-                ],
-                ..Default::default()
-            },
-        ) {
+        let material = match load(if flat { FLAT_FRAGMENT } else { FRAGMENT }) {
             Ok(material) => material,
             Err(err) => {
                 eprintln!("crt: load_material failed: {err}");
                 return None;
             }
         };
+        let steady = if flat {
+            None
+        } else {
+            let source =
+                FRAGMENT.replacen("#version 100", "#version 100\n#define STEADY_TUBE 1", 1);
+            match load(&source) {
+                Ok(material) => Some(material),
+                Err(err) => {
+                    eprintln!("crt: steady shader unavailable, using full shader: {err}");
+                    None
+                }
+            }
+        };
         Some(Self {
             material,
+            steady,
             // The tube starts dark (a finished switch-off); power_on() opens
             // it a few frames in, like Overlay._ready holding the first
             // slow loading frames black.
@@ -234,15 +259,21 @@ impl Crt {
         } else {
             0.0
         };
-        self.material.set_uniform("scanline_strength", 0.15f32);
-        self.material.set_uniform("vignette_strength", 0.35f32);
-        self.material.set_uniform("curvature", 0.06f32);
-        self.material.set_uniform("glitch_intensity", glitch);
-        self.material.set_uniform("time_seconds", now as f32);
-        self.material.set_uniform("power_x", power_x);
-        self.material.set_uniform("power_y", power_y);
-        self.material.set_uniform("power_glow", power_glow);
-        gl_use_material(&self.material);
+        // Keep the expensive effect branches out of normal frames on the Pi.
+        let material = if self.anim.is_none() && glitch == 0.0 {
+            self.steady.as_ref().unwrap_or(&self.material)
+        } else {
+            &self.material
+        };
+        material.set_uniform("scanline_strength", 0.15f32);
+        material.set_uniform("vignette_strength", 0.35f32);
+        material.set_uniform("curvature", 0.06f32);
+        material.set_uniform("glitch_intensity", glitch);
+        material.set_uniform("time_seconds", now as f32);
+        material.set_uniform("power_x", power_x);
+        material.set_uniform("power_y", power_y);
+        material.set_uniform("power_glow", power_glow);
+        gl_use_material(material);
         draw_texture_ex(
             texture,
             0.0,

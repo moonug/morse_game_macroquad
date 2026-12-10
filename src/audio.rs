@@ -6,12 +6,18 @@ use macroquad::audio::{
     load_sound_from_bytes, play_sound, set_sound_volume, stop_sound, PlaySoundParams, Sound,
 };
 
-use crate::controller::Effect;
+use crate::controller::{Effect, GameController};
+use crate::ether;
 use crate::morse;
+use crate::rng::Rng;
 
 const RATE: u32 = 22050;
 const SIDETONE_HZ: f64 = 700.0;
 const INCOMING_HZ: f64 = 600.0;
+/// Pre-rendered station transmissions in the ether pool (Radio stations
+/// share a handful of HISTORIC_TRAFFIC messages; the port bakes them at
+/// init because rendering a CW sound on the transmit frame stalls the Pi).
+const STATION_PHRASE_COUNT: usize = 6;
 
 fn db(db: f64) -> f32 {
     10f64.powf(db / 20.0) as f32
@@ -81,6 +87,81 @@ pub fn render_cw_wav(text: &str, wpm: f64, freq: f64) -> Vec<u8> {
         data.extend_from_slice(&gap7);
     }
     wav(data)
+}
+
+/// When the tone is on, as (start, end) seconds from the start, in
+/// render_cw_wav's timing (Radio._cw_keying): the receiver's dial blinks
+/// and the S-meter swings in step with the audio.
+pub fn cw_keying(text: &str, wpm: f64) -> Vec<(f64, f64)> {
+    let unit = (RATE as f64 * 1.2 / wpm) as usize as f64 / RATE as f64;
+    let mut t = 0.0;
+    let mut on = Vec::new();
+    for word in text.split(' ').filter(|w| !w.is_empty()) {
+        for ch in word.chars() {
+            let Some(code) = morse::encode_char(ch) else {
+                continue;
+            };
+            let len = code.len();
+            for (ei, element) in code.chars().enumerate() {
+                let d = unit * if element == '.' { 1.0 } else { 3.0 };
+                on.push((t, t + d));
+                t += d;
+                if ei < len - 1 {
+                    t += unit;
+                }
+            }
+            t += unit * 3.0;
+        }
+        t += unit * 7.0;
+    }
+    on
+}
+
+/// When each letter of `text` has been fully sent: (seconds from the
+/// start, text so far) (Radio._cw_marks), so the teleprinter prints in
+/// step with the audio.
+pub fn cw_marks(text: &str, wpm: f64) -> Vec<(f64, String)> {
+    let unit = (RATE as f64 * 1.2 / wpm) as usize as f64 / RATE as f64;
+    let mut t = 0.0;
+    let mut got = String::new();
+    let mut marks = Vec::new();
+    for word in text.split(' ').filter(|w| !w.is_empty()) {
+        if !got.is_empty() {
+            got.push(' ');
+        }
+        for ch in word.chars() {
+            let Some(code) = morse::encode_char(ch) else {
+                continue;
+            };
+            let len = code.len();
+            for (ei, element) in code.chars().enumerate() {
+                t += unit * if element == '.' { 1.0 } else { 3.0 };
+                if ei < len - 1 {
+                    t += unit;
+                }
+            }
+            got.push(ch);
+            marks.push((t, got.clone()));
+            t += unit * 3.0;
+        }
+        t += unit * 7.0;
+    }
+    marks
+}
+
+/// One pre-rendered station transmission: the sound plus the metadata
+/// Radio._transmit derives from its picks. The ether pool holds a few of
+/// these; Ether picks one per transmission and reads freq/keying/marks for
+/// the dial, the S-meter and the teleprinter.
+pub struct StationPhrase {
+    pub sound: Sound,
+    pub year: &'static str,
+    pub source: &'static str,
+    pub freq: f64,
+    pub wpm: f64,
+    pub seconds: f64,
+    pub keying: Vec<(f64, f64)>,
+    pub marks: Vec<(f64, String)>,
 }
 
 /// One second of sine, a whole number of cycles for an integer frequency, so
@@ -282,14 +363,19 @@ pub struct Audio {
     paper_in: Sound,
     key_click: Sound,
     carriage: Sound,
+    koch_start: [Sound; GameController::KOCH_START],
     /// The license-class sample words (easy/hard/telegram), pre-rendered:
     /// loading a CW sound on the transition frame stalls the Pi for
     /// seconds (the audio thread is starved by the startup redraws).
     samples: Vec<Sound>,
 }
 
-/// Number of sounds AudioInit loads, one per step() call.
-const LOAD_COUNT: usize = 17;
+/// Number of sounds AudioInit loads, one per step() call (the last
+/// STATION_PHRASE_COUNT are the ether's pre-rendered station phrases).
+const KOCH_LOAD_START: usize = 14;
+const SAMPLE_LOAD_START: usize = KOCH_LOAD_START + GameController::KOCH_START;
+const CORE_LOAD_COUNT: usize = SAMPLE_LOAD_START + 3;
+const LOAD_COUNT: usize = CORE_LOAD_COUNT + STATION_PHRASE_COUNT;
 const _: () = assert!(LOAD_NAMES.len() == LOAD_COUNT);
 const LOAD_NAMES: [&str; LOAD_COUNT] = [
     "sidetone",
@@ -306,9 +392,17 @@ const LOAD_NAMES: [&str; LOAD_COUNT] = [
     "paper_in",
     "key_click",
     "carriage",
+    "koch_k",
+    "koch_m",
     "cw_mail",
     "cw_server",
     "cw_cqd",
+    "stn0",
+    "stn1",
+    "stn2",
+    "stn3",
+    "stn4",
+    "stn5",
 ];
 
 /// Incremental audio initializer: exactly one sound load per step() call,
@@ -318,6 +412,12 @@ const LOAD_NAMES: [&str; LOAD_COUNT] = [
 /// lazy after init. Load order matches the old one-shot Audio::new.
 pub struct AudioInit {
     loaded: Vec<Sound>,
+    /// Steps taken so far (drives the step() match).
+    steps: usize,
+    /// The station pool's picks: (HISTORIC_TRAFFIC index, wpm, freq),
+    /// chosen once at construction like Radio._transmit's random picks.
+    station_picks: Vec<(usize, f64, f64)>,
+    station_phrases: Vec<StationPhrase>,
     started: f64,
 }
 
@@ -327,8 +427,10 @@ pub enum AudioStep {
     /// (the call after the last load returns Done).
     Loaded(usize, &'static str),
     /// Init finished: Some(Audio), or None if a load failed (the game
-    /// continues silent, as before).
-    Done(Option<Audio>),
+    /// continues silent, as before). The pre-rendered station phrase pool
+    /// rides along for the ether (the stations still schedule and the
+    /// monitor still lives when the core audio failed).
+    Done(Option<Audio>, Vec<StationPhrase>),
 }
 
 impl Default for AudioInit {
@@ -339,8 +441,25 @@ impl Default for AudioInit {
 
 impl AudioInit {
     pub fn new() -> Self {
+        // The station pool's messages, wpm and freq: Radio._transmit picks
+        // these per transmission; the port bakes a handful at init (one
+        // render per step, after the AudioInit lesson) and the ether
+        // picks from the pool.
+        let mut rng = Rng::from_entropy();
+        let mut indices: Vec<usize> = (0..ether::HISTORIC_TRAFFIC.len()).collect();
+        for i in 0..STATION_PHRASE_COUNT {
+            let k = i + rng.index(indices.len() - i);
+            indices.swap(i, k);
+        }
+        let station_picks = indices[..STATION_PHRASE_COUNT]
+            .iter()
+            .map(|&index| (index, 14.0 + rng.f64() * 8.0, ether::station_freq(&mut rng)))
+            .collect();
         Self {
             loaded: Vec::new(),
+            steps: 0,
+            station_picks,
+            station_phrases: Vec::new(),
             started: macroquad::time::get_time(),
         }
     }
@@ -352,7 +471,38 @@ impl AudioInit {
 
     /// Load exactly one sound; call once per frame until Done.
     pub async fn step(&mut self) -> AudioStep {
-        let i = self.loaded.len();
+        let i = self.steps;
+        if i >= LOAD_COUNT {
+            let phrases = std::mem::take(&mut self.station_phrases);
+            return AudioStep::Done(Some(self.finish()), phrases);
+        }
+        self.steps += 1;
+        if i >= CORE_LOAD_COUNT {
+            // The ether's station pool: one pre-rendered HISTORIC_TRAFFIC
+            // phrase per step (Radio renders on transmit; the port cannot,
+            // see the AudioInit lesson). Keying/marks come from the same
+            // timing as the WAV so the dial and the paper track the audio.
+            let (index, wpm, freq) = self.station_picks[i - CORE_LOAD_COUNT];
+            let (year, source, text) = ether::HISTORIC_TRAFFIC[index];
+            let keying = cw_keying(text, wpm);
+            let marks = cw_marks(text, wpm);
+            let bytes = render_cw_wav(text, wpm, freq);
+            let seconds = (bytes.len() - 44) as f64 / (RATE * 2) as f64;
+            let Ok(sound) = load_sound_from_bytes(&bytes).await else {
+                return AudioStep::Done(None, Vec::new());
+            };
+            self.station_phrases.push(StationPhrase {
+                sound,
+                year,
+                source,
+                freq,
+                wpm,
+                seconds,
+                keying,
+                marks,
+            });
+            return AudioStep::Loaded(i, LOAD_NAMES[i]);
+        }
         let result = match i {
             0 => load_sound_from_bytes(&sine_loop_wav(SIDETONE_HZ)).await,
             1 => load_sound_from_bytes(&noise_loop_wav(3.0)).await,
@@ -378,17 +528,22 @@ impl AudioInit {
             13 => {
                 load_sound_from_bytes(include_bytes!("../assets/sounds/carriage_return.wav")).await
             }
-            // The license-class sample words, pre-rendered: loading a CW
-            // sound on the transition frame stalls the Pi for seconds (the
-            // audio thread is starved by the startup redraws).
-            14..=16 => {
-                let word = ["MAIL", "SERVER", "CQD"][i - 14];
+            // The first Koch lesson reuses these letters on entry and
+            // after every answer. Rendering and decoding costs a Pi frame.
+            KOCH_LOAD_START..SAMPLE_LOAD_START => {
+                let index = i - KOCH_LOAD_START;
+                let letter = &GameController::KOCH_ORDER[index..index + 1];
+                let bytes = render_cw_wav(letter, GameController::PRACTICE_WPM, INCOMING_HZ);
+                load_sound_from_bytes(&bytes).await
+            }
+            SAMPLE_LOAD_START..CORE_LOAD_COUNT => {
+                let word = ["MAIL", "SERVER", "CQD"][i - SAMPLE_LOAD_START];
                 load_sound_from_bytes(&render_cw_wav(word, 12.0, INCOMING_HZ)).await
             }
-            _ => return AudioStep::Done(Some(self.finish())),
+            _ => unreachable!("index outside core audio loads"),
         };
         let Ok(sound) = result else {
-            return AudioStep::Done(None);
+            return AudioStep::Done(None, Vec::new());
         };
         self.loaded.push(sound);
         // Even the last load reports Loaded so every load is traceable;
@@ -399,7 +554,7 @@ impl AudioInit {
     // shortcut: sounds map to Audio fields by load position — keep this
     // order in sync with the step() match arms above.
     fn finish(&mut self) -> Audio {
-        debug_assert_eq!(self.loaded.len(), LOAD_COUNT);
+        debug_assert_eq!(self.loaded.len(), CORE_LOAD_COUNT);
         let mut it = std::mem::take(&mut self.loaded).into_iter();
         let audio = Audio {
             sidetone: it.next().unwrap(),
@@ -418,6 +573,7 @@ impl AudioInit {
             paper_in: it.next().unwrap(),
             key_click: it.next().unwrap(),
             carriage: it.next().unwrap(),
+            koch_start: std::array::from_fn(|_| it.next().unwrap()),
             samples: it.collect(),
         };
         play_sound(
@@ -525,6 +681,20 @@ impl Audio {
         }
     }
 
+    fn play_cw(&mut self, sound: Sound) {
+        // Cached sounds outlive playback: dropping the preceding handle
+        // alone no longer stops it, including a replay of the same letter.
+        self.stop_cw();
+        play_sound(
+            &sound,
+            PlaySoundParams {
+                looped: false,
+                volume: db(-10.0),
+            },
+        );
+        self.cw = Some(sound);
+    }
+
     /// EGG_DB in Radio.gd.
     pub fn egg_start(&self) {
         play_sound(
@@ -546,6 +716,14 @@ impl Audio {
 
     pub fn set_ether(&self, on: bool) {
         set_sound_volume(&self.hiss, if on { db(-20.0) } else { 0.0 });
+    }
+
+    /// Per-frame hiss level (Radio._process: HISS_DB + 2*sin(now*0.7)
+    /// through the Ether bus, ducked while playing). Ether computes the
+    /// dB value analytically; App::tick calls this every frame, making
+    /// the tick authoritative over the one-shot set_ether above.
+    pub fn set_hiss_volume(&self, volume_db: f64) {
+        set_sound_volume(&self.hiss, db(volume_db));
     }
 
     pub async fn apply(&mut self, effects: &[Effect], now: f64) {
@@ -580,19 +758,23 @@ impl Audio {
                     },
                 ),
                 Effect::PlayCw { text, wpm, delay } => {
-                    let bytes = render_cw_wav(text, *wpm, INCOMING_HZ);
-                    if let Ok(sound) = load_sound_from_bytes(&bytes).await {
+                    let starters = &GameController::KOCH_ORDER[..GameController::KOCH_START];
+                    let cached = if *wpm == GameController::PRACTICE_WPM && text.len() == 1 {
+                        starters.find(text.as_str())
+                    } else {
+                        None
+                    };
+                    let sound = if let Some(index) = cached {
+                        Some(self.koch_start[index].clone())
+                    } else {
+                        let bytes = render_cw_wav(text, *wpm, INCOMING_HZ);
+                        load_sound_from_bytes(&bytes).await.ok()
+                    };
+                    if let Some(sound) = sound {
                         if *delay > 0.0 {
                             self.pending_cw.push((now + delay, sound));
                         } else {
-                            play_sound(
-                                &sound,
-                                PlaySoundParams {
-                                    looped: false,
-                                    volume: db(-10.0),
-                                },
-                            );
-                            self.cw = Some(sound);
+                            self.play_cw(sound);
                         }
                     }
                 }
@@ -612,14 +794,7 @@ impl Audio {
         while i < self.pending_cw.len() {
             if self.pending_cw[i].0 <= now {
                 let (_, sound) = self.pending_cw.remove(i);
-                play_sound(
-                    &sound,
-                    PlaySoundParams {
-                        looped: false,
-                        volume: db(-10.0),
-                    },
-                );
-                self.cw = Some(sound);
+                self.play_cw(sound);
             } else {
                 i += 1;
             }
@@ -630,6 +805,25 @@ impl Audio {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn cw_keying_and_marks_match_paris_timing() {
+        // At 12 WPM the unit is exactly 0.1 s (2205 samples): "E" is one
+        // dit, then a 3-unit letter gap and a 7-unit word gap.
+        let keying = cw_keying("E", 12.0);
+        assert_eq!(keying, vec![(0.0, 0.1)]);
+        let marks = cw_marks("E", 12.0);
+        assert_eq!(marks, vec![(0.1, "E".to_string())]);
+        // "SE" at 12 WPM: S = 3 dits + 2 intra-gaps = 0.5 s, then the
+        // 3-unit letter gap, then E's dit ends at 0.9 s.
+        let expected = [(0.0, 0.1), (0.2, 0.3), (0.4, 0.5), (0.8, 0.9)];
+        for (got, want) in cw_keying("SE", 12.0).iter().zip(expected) {
+            assert!((got.0 - want.0).abs() < 1e-9 && (got.1 - want.1).abs() < 1e-9);
+        }
+        let marks = cw_marks("SE", 12.0);
+        assert!((marks[0].0 - 0.5).abs() < 1e-9 && marks[0].1 == "S");
+        assert!((marks[1].0 - 0.9).abs() < 1e-9 && marks[1].1 == "SE");
+    }
 
     #[test]
     fn cw_wav_matches_paris_timing() {

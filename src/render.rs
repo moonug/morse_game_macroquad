@@ -1,9 +1,13 @@
+use crate::atlas::{GlyphAtlas, SizeAtlas};
 use crate::config::{self, Rgba};
 use crate::controller::GameController;
 use crate::egg::{self, EasterEgg};
+use crate::ether::{Ether, PASSBAND, TAPE_LINES};
 use crate::morse;
+use crate::rhythm::Rhythm;
 use crate::scores::{self, HighScores};
-use crate::state::GameState;
+use crate::state::{GameState, State};
+use crate::words::WordGenerator;
 use macroquad::material::{load_material, Material, MaterialParams};
 use macroquad::prelude::*;
 use macroquad::text::{draw_text_ex, measure_text, Font, TextParams};
@@ -240,9 +244,24 @@ const LOGO_ROWS: [(&str, &str, &str); 13] = [
     ),
 ];
 
+/// The four tape-mechanism frame sheets (see --export-tape).
+pub struct TapeSheets {
+    pub reel: Texture2D,
+    pub roller: Texture2D,
+    pub stylus: Texture2D,
+    pub lamp: Texture2D,
+}
+
 pub struct Renderer {
+    /// Column of the status bar's modem lamps (set by draw_status_bar's
+    /// text layout, read by draw_status_leds on the dynamic layer).
+    status_led_col: std::cell::Cell<i32>,
     pub font: Font,
+    /// Godot-exact glyph masks (see src/atlas.rs): the reference rasterizes
+    /// this font with AA off, macroquad does not — blit the real masks.
+    atlas: GlyphAtlas,
     pub paper_grain: Texture2D,
+    tape: TapeSheets,
     pub wordmark: Texture2D,
     pub qr: Texture2D,
     pub width: f32,
@@ -258,6 +277,10 @@ pub struct Renderer {
     glow_atlas: RenderTarget,
     /// Cleared once before the first slot render.
     glow_atlas_ready: std::cell::Cell<bool>,
+    /// Bumped when a new glow halo is baked: the incremental composite's
+    /// letter key rides it, so a letter drawn halo-less (halo baked a
+    /// frame later) gets redrawn with it.
+    glow_generation: std::cell::Cell<u64>,
     /// Atlas exhausted (not expected: the used (char, size) set is dozens
     /// of slots); further glyphs keep the 33-draw fallback.
     glow_atlas_full: std::cell::Cell<bool>,
@@ -277,8 +300,37 @@ pub struct Renderer {
     /// and read once at startup, so a same-binary Pi A/B can attribute the
     /// egg frame time (MORSE_EGG_BLANK / _NO_NEON / _NO_TRAILS / _NO_FLUX).
     egg_profile: EggProfile,
+    /// The ether monitor's static base (panel metal, dial scale, meter
+    /// face, roller), baked by ensure_ether_panel_base at the
+    /// frame-top safe point and blitted by draw_ether_monitor; only the
+    /// live parts (pointer, marks, needle, lamps, paper lines) redraw per
+    /// frame, which keeps the menu's dynamic layer in the single-digit-ms
+    /// ballpark on the Pi 1B.
+    ether_base_rt: RenderTarget,
+    /// Invalidator for ether_base_rt: screen size + glow step.
+    ether_base_key: std::cell::Cell<String>,
+    /// The teleprinter paper and ink (year + copied lines + cursor),
+    /// baked by ensure_ether_paper when the printing changes — the lines
+    /// are per-glyph draws, too many to redraw at the keying-driven
+    /// composite rate on the Pi 1B.
+    ether_paper_rt: RenderTarget,
+    /// Invalidator for ether_paper_rt: the paper's content key.
+    ether_paper_key: std::cell::Cell<String>,
+    /// Bake the panel base into ether_base_rt (Pi/CRT paths, where the
+    /// scene goes through a render target anyway) or draw it directly
+    /// (flat golden path: byte-space blending inside the base RT would
+    /// shift alpha-blended panel pixels against the sRGB references).
+    /// Set by App once it knows the draw path.
+    pub ether_panel_cached: bool,
     pub offset_x: f32,
     pub offset_y: f32,
+}
+
+/// How the Playing abort is armed (Main.abort_by_morse + the window),
+/// passed to the banner queue.
+pub struct AbortState {
+    pub by_morse: bool,
+    pub armed_until: f64,
 }
 
 /// Identity of the egg's post-jump picture; see Renderer::egg_frame_key.
@@ -332,14 +384,18 @@ impl Renderer {
     pub fn new(
         font: Font,
         paper_grain: Texture2D,
+        tape: TapeSheets,
         wordmark: Texture2D,
         qr: Texture2D,
         width: f32,
         height: f32,
     ) -> Self {
         let mut renderer = Self {
+            status_led_col: std::cell::Cell::new(-1),
             font,
+            atlas: GlyphAtlas::load(),
             paper_grain,
+            tape,
             wordmark,
             qr,
             width,
@@ -355,6 +411,7 @@ impl Renderer {
             stamp_ready: std::cell::Cell::new(false),
             glow_atlas: render_target(GLOW_ATLAS_SIZE, GLOW_ATLAS_SIZE),
             glow_atlas_ready: std::cell::Cell::new(false),
+            glow_generation: std::cell::Cell::new(0),
             glow_atlas_full: std::cell::Cell::new(false),
             glow_cursor: std::cell::RefCell::new((0.0, 0.0, 0.0)),
             glow_halos: std::cell::RefCell::new(HashMap::new()),
@@ -390,6 +447,11 @@ impl Renderer {
                 .map_err(|err| eprintln!("glow: load_material failed: {err}; using draw stack"))
                 .ok()
             },
+            ether_base_rt: render_target(2, 2),
+            ether_base_key: std::cell::Cell::new(String::new()),
+            ether_paper_rt: render_target(2, 2),
+            ether_paper_key: std::cell::Cell::new(String::new()),
+            ether_panel_cached: false,
             egg_profile: EggProfile {
                 blank: std::env::var_os("MORSE_EGG_BLANK").is_some(),
                 no_neon: std::env::var_os("MORSE_EGG_NO_NEON").is_some(),
@@ -410,9 +472,56 @@ impl Renderer {
         self.rows = ((height / self.char_h) as i32).max(25);
         self.offset_x = (width - self.cols as f32 * self.char_w) / 2.0;
         self.offset_y = (height - self.rows as f32 * self.char_h) / 2.0;
+        let region = self.ether_monitor_rect();
+        self.ether_base_rt = render_target(region.w.max(1.0) as u32, region.h.max(1.0) as u32);
+        self.ether_base_rt.texture.set_filter(FilterMode::Nearest);
+        self.ether_base_key.set(String::new());
+        let (_, _, _, paper, roller) = self.ether_panel_geom(region);
+        self.ether_paper_rt = render_target(
+            paper.w.max(1.0) as u32,
+            (roller.y - paper.y).max(1.0) as u32,
+        );
+        self.ether_paper_rt.texture.set_filter(FilterMode::Nearest);
+        self.ether_paper_key.set(String::new());
     }
 
-    pub fn draw_main_menu(&self, state: &GameState, scores: &HighScores, key_online: bool) {
+    /// The ether monitor's rect on screen (receiver panel + teleprinter
+    /// paper): the dynamic layer's redraw region and the base cache's
+    /// geometry.
+    pub fn ether_monitor_rect(&self) -> Rect {
+        let top = self.offset_y + 25.0 * self.char_h + 3.0;
+        let h = (self.rows - 3 - 25) as f32 * self.char_h - 8.0;
+        Rect::new(
+            self.offset_x + 2.0 * self.char_w,
+            top,
+            (self.cols - 4) as f32 * self.char_w,
+            h,
+        )
+    }
+
+    /// The complete menu (static layer + living ether monitor). The
+    /// direct screenshot/golden path uses this: it has no cache and must
+    /// draw the whole picture in one pass. The interactive path bakes
+    /// only draw_main_menu_static into the cache and draws
+    /// draw_menu_dynamic over it each time the ether's frame key changes.
+    pub fn draw_main_menu(
+        &self,
+        state: &GameState,
+        scores: &HighScores,
+        key_online: bool,
+        ether: &Ether,
+        menu_decoded: &str,
+        menu_sequence: &str,
+    ) {
+        self.draw_main_menu_static(scores, key_online);
+        self.draw_menu_dynamic(ether, false, menu_decoded, menu_sequence);
+        self.draw_menu_selection(state);
+    }
+
+    /// The menu without the ether monitor panel: cacheable, changes only
+    /// on bridge and minute-rollover events (the selection lines are
+    /// composite overlays).
+    pub fn draw_main_menu_static(&self, scores: &HighScores, key_online: bool) {
         self.draw_static_frame();
         self.draw_row(0, &self.border_top(), config::colors::BORDER);
         self.draw_row(
@@ -445,16 +554,34 @@ impl Renderer {
         ));
         self.draw_row(16, &self.sep_light(), config::colors::BORDER);
         self.draw_row(24, &self.fmt(""), config::colors::BORDER);
-        self.draw_text_at(3, 24, "MORSE INPUT:", config::colors::HINT);
+        // The MORSE INPUT label stays out of the cache: Godot draws it in
+        // the per-frame menu layer, AFTER the duty sheet's shadow rects,
+        // which would otherwise darken its top (the "shadow" bug).
         self.draw_status_bar("HH ........ CLEAR INPUT   AS .-... ETHER", key_online);
-        self.draw_duty_sheet(state, scores);
-        self.draw_ether_monitor();
+        self.draw_duty_sheet(scores);
+    }
+
+    /// Port of Main._draw_menu_dynamic: the ether monitor (receiver panel
+    /// and teleprinter paper) plus the menu's Morse line and the
+    /// status-bar modem lamps. Drawn over the cached static layer.
+    pub fn draw_menu_dynamic(
+        &self,
+        ether: &Ether,
+        tx: bool,
+        menu_decoded: &str,
+        menu_sequence: &str,
+    ) {
+        let now = macroquad::time::get_time() as f64;
+        self.draw_ether_monitor(ether, now);
+        self.draw_menu_morse(24, menu_decoded, menu_sequence);
+        self.draw_status_leds(tx, ether.rx_active(now));
     }
 
     /// Port of Main._draw_menu_morse: the decoded letters so far and the
     /// pending key marks on the MORSE INPUT line (whose static label lives
     /// in the cached screen), drawn over the cache.
     pub fn draw_menu_morse(&self, row: i32, menu_decoded: &str, menu_sequence: &str) {
+        self.draw_text_at(3, row, "MORSE INPUT:", config::colors::HINT);
         let text_col = 3 + "MORSE INPUT:".len() as i32 + 2;
         self.draw_text_at(text_col, row, menu_decoded, config::colors::TEXT);
         let marks_col =
@@ -475,6 +602,13 @@ impl Renderer {
     }
 
     pub fn draw_difficulty_select(&self, state: &GameState, anim: &LicenseAnim) {
+        self.draw_difficulty_static();
+        self.draw_difficulty_dynamic(state, anim);
+    }
+
+    /// The license-select frame and labels: cacheable; never changes (the
+    /// cards are a composite overlay).
+    pub fn draw_difficulty_static(&self) {
         self.draw_static_frame();
         self.draw_row(0, &self.border_top(), config::colors::BORDER);
         self.draw_row(
@@ -490,7 +624,12 @@ impl Renderer {
         );
         self.draw_status_bar("", false);
         self.draw_text_at(3, self.rows - 5, "MORSE INPUT:", config::colors::HINT);
+    }
 
+    /// The three license cards (lift, selection, sample letter, stamp):
+    /// animated and selection-dependent; drawn on the composite every
+    /// frame while the license animation runs.
+    pub fn draw_difficulty_dynamic(&self, state: &GameState, anim: &LicenseAnim) {
         let card_cols = (self.cols - 10) / 3;
         for i in 0..3 {
             let cls = state.difficulty_options[i].action;
@@ -596,9 +735,8 @@ impl Renderer {
         set_default_camera();
     }
 
-    pub fn draw_shift_end(&self, state: &GameState) {
-        self.draw_playing(state);
-        let t = (now_unix() - state.shift_end_time).max(0.0);
+    pub fn draw_shift_end(&self, state: &GameState, words: &WordGenerator, t: f64) {
+        self.draw_playing(state, words);
         draw_rectangle(
             0.0,
             0.0,
@@ -1002,9 +1140,10 @@ impl Renderer {
             config::colors::HINT,
         );
         self.draw_status_bar("", false);
+        // Godot composites the card's own viewport at a whole-pixel origin.
         let rect = Rect::new(
-            self.offset_x + 6.0 * self.char_w,
-            self.offset_y + 3.0 * self.char_h + 6.0,
+            (self.offset_x + 6.0 * self.char_w).round(),
+            (self.offset_y + 3.0 * self.char_h + 6.0).round(),
             (self.cols - 12) as f32 * self.char_w,
             22.0 * self.char_h,
         );
@@ -1418,12 +1557,13 @@ impl Renderer {
             inner.h,
             rgba(alpha(INK_BLUE, 0.14)),
         );
+        // Macroquad insets half the given thickness; center the 1.5 px rule on the edge.
         draw_rectangle_lines(
-            inner.x,
-            inner.y,
-            inner.w,
-            inner.h,
-            1.5,
+            inner.x - 0.75,
+            inner.y - 0.75,
+            inner.w + 1.5,
+            inner.h + 1.5,
+            3.0,
             rgba(alpha(INK_BLUE, 0.7)),
         );
         self.ink_text_centered(
@@ -1447,8 +1587,14 @@ impl Renderer {
         );
         let pm = vec2(ps.x - 6.0, ps.y + 30.0);
         let ink = alpha(INK, 0.6);
-        self.draw_arc_segment(pm, 34.0, 0.0, std::f32::consts::TAU, 2.0, rgba(ink));
-        self.draw_arc_segment(pm, 28.0, 0.0, std::f32::consts::TAU, 1.0, rgba(ink));
+        for (radius, width) in [(34.0, 2.0), (28.0, 1.0)] {
+            let ring = (0..=56).map(|i| {
+                let angle = (i % 56) as f32 * std::f32::consts::TAU / 56.0;
+                let normal = Vec2::from_angle(angle);
+                (pm + normal * radius, normal)
+            });
+            Self::draw_postmark_stroke(ring, width, rgba(ink));
+        }
         let date = local_date();
         let day = date.get(0..2).unwrap_or("");
         let month = date.get(3..5).unwrap_or("");
@@ -1457,22 +1603,71 @@ impl Renderer {
             "JAN", "FEB", "MAR", "APR", "MAY", "JUN", "JUL", "AUG", "SEP", "OCT", "NOV", "DEC",
         ];
         let month_name = months[month.parse::<usize>().unwrap_or(1).saturating_sub(1)];
-        self.ink_text_centered(pm.x, pm.y - 13.0, "LM#9", small - 4, rgba(ink));
+        // Rotate the glyphs with their baselines, without switching the compositor's camera.
+        let tilt = Mat4::from_translation(pm.extend(0.0)) * Mat4::from_rotation_z(-0.2);
+        unsafe { get_internal_gl().quad_gl.push_model_matrix(tilt) };
+        self.ink_text_centered(0.0, -13.0, "LM#9", small - 4, rgba(ink));
         self.ink_text_centered(
-            pm.x,
-            pm.y + 1.0,
+            0.0,
+            1.0,
             &format!("{day} {month_name}"),
             small - 3,
             rgba(ink),
         );
-        self.ink_text_centered(pm.x, pm.y + 14.0, year, small - 4, rgba(ink));
+        self.ink_text_centered(0.0, 14.0, year, small - 4, rgba(ink));
+        unsafe { get_internal_gl().quad_gl.pop_model_matrix() };
         for i in 0..4 {
-            let y = pm.y - 18.0 + i as f32 * 12.0;
-            self.draw_arc_segment(vec2(pm.x + 42.0, y), 18.0, 3.4, 6.0, 1.5, rgba(ink));
+            let y = pm.y - 30.0 + i as f32 * 9.0;
+            let wave = (0..)
+                .map(|step| pm.x + 36.0 + step as f32 * 3.0)
+                .take_while(|&x| x < ps.x + ps.w + 18.0)
+                .map(|x| {
+                    let (sin, cos) = ((x - pm.x) * 0.22).sin_cos();
+                    (vec2(x, y + sin * 3.0), vec2(-0.66 * cos, 1.0).normalize())
+                });
+            Self::draw_postmark_stroke(wave, 1.5, rgba(ink));
         }
     }
 
+    fn draw_postmark_stroke(samples: impl Iterator<Item = (Vec2, Vec2)>, width: f32, ink: Color) {
+        // Shared cross-sections close gaps at bends; a one-pixel alpha ramp softens the ink edge.
+        let half = width / 2.0;
+        let clear = Color { a: 0.0, ..ink };
+        let mut vertices = Vec::new();
+        let mut indices = Vec::new();
+        for (point, normal) in samples {
+            let start = vertices.len() as u16;
+            for (offset, color) in [
+                (-half - 0.5, clear),
+                (0.5 - half, ink),
+                (half - 0.5, ink),
+                (half + 0.5, clear),
+            ] {
+                let p = point + normal * offset;
+                vertices.push(Vertex::new(p.x, p.y, 0.0, 0.0, 0.0, color));
+            }
+            if start != 0 {
+                for right in start..start + 3 {
+                    let left = right - 4;
+                    indices.extend([left, right, right + 1, left, right + 1, left + 1]);
+                }
+            }
+        }
+        draw_mesh(&Mesh {
+            vertices,
+            indices,
+            texture: None,
+        });
+    }
+
     pub fn draw_high_scores(&self, state: &GameState, scores: &HighScores) {
+        self.draw_high_scores_static();
+        self.draw_high_scores_dynamic(state, scores);
+    }
+
+    /// The station-log paper, headers, column labels and ruling lines:
+    /// cacheable; changes never (the records table is a composite overlay).
+    pub fn draw_high_scores_static(&self) {
         self.draw_static_frame();
         self.draw_row(0, &self.border_top(), config::colors::BORDER);
         self.draw_row(
@@ -1542,14 +1737,6 @@ impl Renderer {
                 alpha(INK, 0.7),
             );
         }
-        self.ink_text(
-            best_x,
-            y,
-            &format!("BEST {}", config::class_name(&state.high_score_difficulty)),
-            small,
-            alpha(INK, 0.7),
-        );
-
         let first_line = y + line_h / 2.0;
         let n_lines = ((rect.y + rect.h - 16.0 - first_line) / line_h) as i32;
         for i in 0..=n_lines {
@@ -1576,6 +1763,35 @@ impl Renderer {
             rgba(alpha(INK, 0.3)),
         );
 
+        self.draw_dog_ear(rect, 34.0);
+        self.draw_text_at(3, self.rows - 5, "MORSE INPUT:", config::colors::HINT);
+    }
+
+    /// The records table (sessions + the selected class's best) and the
+    /// BEST column label: change per TAB; drawn on the composite over the
+    /// cached static sheet.
+    pub fn draw_high_scores_dynamic(&self, state: &GameState, scores: &HighScores) {
+        let rect = Rect::new(
+            self.offset_x + 3.0 * self.char_w,
+            self.offset_y + 3.0 * self.char_h + 6.0,
+            (self.cols - 6) as f32 * self.char_w,
+            (self.rows - 8) as f32 * self.char_h,
+        );
+        let small = self.font_size;
+        let advance = self.advance(small);
+        let line_h = self.char_h;
+        let left = rect.x + 44.0;
+        let y = rect.y + 26.0 + 34.0;
+        let best_x = left + 54.0 * advance;
+        let first_line = y + line_h / 2.0;
+        let n_lines = ((rect.y + rect.h - 16.0 - first_line) / line_h) as i32;
+        self.ink_text(
+            best_x,
+            y,
+            &format!("BEST {}", config::class_name(&state.high_score_difficulty)),
+            small,
+            alpha(INK, 0.7),
+        );
         let sessions = scores.all_sessions();
         if sessions.is_empty() {
             self.ink_text(
@@ -1643,8 +1859,6 @@ impl Renderer {
                 color,
             );
         }
-        self.draw_dog_ear(rect, 34.0);
-        self.draw_text_at(3, self.rows - 5, "MORSE INPUT:", config::colors::HINT);
     }
 
     /// The blinking callsign cursor, drawn over the cached static layer
@@ -1670,6 +1884,13 @@ impl Renderer {
     }
 
     pub fn draw_nickname_input(&self, state: &GameState, scores: &HighScores) {
+        self.draw_nickname_static(state);
+        self.draw_nickname_dynamic(state, scores);
+    }
+
+    /// The license card frame, class/date lines, callsign label and the
+    /// callsign table: cacheable; changes only per screen entry.
+    pub fn draw_nickname_static(&self, state: &GameState) {
         self.draw_static_frame();
         self.draw_row(0, &self.border_top(), config::colors::BORDER);
         self.draw_row(
@@ -1738,16 +1959,43 @@ impl Renderer {
         let after = self.ink_text(left, y, "CALLSIGN: ", small, INK);
         let field_w = rect.x + rect.w - 36.0 - after;
         draw_rectangle(after, y + 22.0, field_w, 2.0, rgba(alpha(INK, 0.6)));
+        self.draw_callsign_table(left, y + 39.0, rect.w - 72.0);
+        let sig_y = rect.y + rect.h - 12.0;
+        let sig_x = self.ink_text(
+            left,
+            sig_y,
+            "SIGNATURE OF EXAMINER:  ",
+            small,
+            alpha(INK, 0.5),
+        );
+        self.ink_text(sig_x, sig_y, "____________________", small, alpha(INK, 0.5));
+        self.draw_text_at(3, self.rows - 6, "MORSE INPUT:", config::colors::HINT);
+    }
+
+    /// The keyed callsign and the renewal/best line: change per keyed
+    /// letter; drawn on the composite over the cached static card.
+    pub fn draw_nickname_dynamic(&self, state: &GameState, scores: &HighScores) {
+        let rect = Rect::new(
+            self.offset_x + 10.0 * self.char_w,
+            self.offset_y + 4.0 * self.char_h,
+            (self.cols - 20) as f32 * self.char_w,
+            15.0 * self.char_h,
+        );
+        let small = self.font_size;
+        let advance = self.advance(small);
+        let left = rect.x + 36.0;
+        // Same layout math as draw_nickname_static: title 36, issuer +30,
+        // divider +26, class/date +30, callsign line +54.
+        let y = rect.y + 36.0 + 30.0 + 26.0 + 30.0 + 54.0;
+        let after = left + "CALLSIGN: ".len() as f32 * advance;
         let typed = &state.nickname_input;
         self.ink_text(after + 8.0, y, typed, small * 2, INK_BLUE);
-        y += 35.0;
-        self.draw_callsign_table(left, y + 4.0, rect.w - 72.0);
-        y += 4.0 * (small as f32 - 2.0);
+        let ry = y + 35.0 + 4.0 * (small as f32 - 2.0);
         let call = typed.trim();
         if !call.is_empty() && scores.has_played(call) {
             self.ink_text(
                 left,
-                y,
+                ry,
                 &format!("RENEWAL - WELCOME BACK, {call}"),
                 small - 4,
                 INK_GREEN,
@@ -1755,7 +2003,7 @@ impl Renderer {
             if let Some(best) = scores.best_for(call, &state.difficulty) {
                 self.ink_text(
                     left,
-                    y + 19.0,
+                    ry + 19.0,
                     &format!(
                         "YOUR BEST IN THIS CLASS: {} {}. BEAT IT!",
                         scores::points(best),
@@ -1771,7 +2019,7 @@ impl Renderer {
             } else {
                 self.ink_text(
                     left,
-                    y + 19.0,
+                    ry + 19.0,
                     &format!(
                         "FIRST SHIFT IN {} CLASS - GOOD LUCK!",
                         config::class_name(&state.difficulty)
@@ -1781,16 +2029,6 @@ impl Renderer {
                 );
             }
         }
-        let sig_y = rect.y + rect.h - 12.0;
-        let sig_x = self.ink_text(
-            left,
-            sig_y,
-            "SIGNATURE OF EXAMINER:  ",
-            small,
-            alpha(INK, 0.5),
-        );
-        self.ink_text(sig_x, sig_y, "____________________", small, alpha(INK, 0.5));
-        self.draw_text_at(3, self.rows - 6, "MORSE INPUT:", config::colors::HINT);
     }
 
     /// Where the examiner's signature starts and its scale, same layout
@@ -1829,7 +2067,14 @@ impl Renderer {
         }
     }
 
-    pub fn draw_practice(&self, state: &GameState) {
+    pub fn draw_practice(&self, state: &GameState, rhythm: &Rhythm, now: f64) {
+        self.draw_practice_static(state);
+        self.draw_practice_dynamic(state, rhythm, now);
+    }
+
+    /// Frame, hints, lesson table and the static tape: cacheable; changes
+    /// only with the practice mode or the koch lesson level.
+    pub fn draw_practice_static(&self, state: &GameState) {
         self.draw_static_frame();
         let mode = state.practice_mode.as_str();
         let free = mode != "koch";
@@ -1860,15 +2105,10 @@ impl Renderer {
         self.draw_row(5, &self.fmt(prompt), config::colors::TEXT);
         self.draw_row(10, &self.sep_light(), config::colors::BORDER);
         self.draw_row(11, &self.fmt("RECEIVER TAPE:"), config::colors::TEXT);
-        self.draw_paper_tape(Rect::new(
-            self.offset_x + 2.0 * self.char_w,
-            self.offset_y + 12.0 * self.char_h,
-            (self.cols - 4) as f32 * self.char_w,
-            3.0 * self.char_h,
-        ));
+        self.draw_paper_tape(self.tape_rect(12));
         self.draw_row(15, &self.sep_light(), config::colors::BORDER);
         if free {
-            self.draw_alphabet_chart(16, 6, state);
+            self.draw_alphabet_chart(16, state);
         } else {
             let learned = &GameController::KOCH_ORDER[..state.practice_level];
             self.draw_row(
@@ -1885,7 +2125,7 @@ impl Renderer {
                 config::colors::MENU_HEADER,
             );
             self.draw_row(17, &self.sep_light(), config::colors::BORDER);
-            self.draw_alphabet_chart(18, 6, state);
+            self.draw_alphabet_chart(18, state);
         }
         self.draw_row(24, &self.sep_light(), config::colors::BORDER);
         if mode == "ear" {
@@ -1920,34 +2160,43 @@ impl Renderer {
             config::colors::HINT,
         );
         self.draw_status_bar("", false);
-
-        if mode == "koch" {
-            let progress = state.practice_recent.iter().filter(|&&ok| ok).count();
-            self.draw_row(
-                3,
-                &self.fmt(&format!(
-                    "COMPLETED: {}   ERRORS: {}   NEXT LETTER: {}/{} RIGHT",
-                    state.practice_completed,
-                    state.practice_errors,
-                    progress,
-                    GameController::KOCH_WINDOW
-                )),
-                config::colors::TEXT,
-            );
-        } else {
-            self.draw_row(
-                3,
-                &self.fmt(&format!(
-                    "COMPLETED: {}   ERRORS: {}",
-                    state.practice_completed, state.practice_errors
-                )),
-                config::colors::TEXT,
-            );
-        }
-        self.draw_practice_letter(6, state);
     }
 
-    fn draw_practice_letter(&self, top_row: i32, state: &GameState) {
+    /// Counters, the current letter and the transient banner: change on
+    /// key presses; drawn on the composite every frame.
+    /// The School counters row text, shared by the full composite and the
+    /// incremental region redraw so both lay down identical pixels.
+    pub fn practice_counters_text(&self, state: &GameState) -> String {
+        if state.practice_mode == "koch" {
+            let progress = state.practice_recent.iter().filter(|&&ok| ok).count();
+            self.fmt(&format!(
+                "COMPLETED: {}   ERRORS: {}   NEXT LETTER: {}/{} RIGHT",
+                state.practice_completed,
+                state.practice_errors,
+                progress,
+                GameController::KOCH_WINDOW
+            ))
+        } else {
+            self.fmt(&format!(
+                "COMPLETED: {}   ERRORS: {}",
+                state.practice_completed, state.practice_errors
+            ))
+        }
+    }
+
+    pub fn draw_practice_dynamic(&self, state: &GameState, rhythm: &Rhythm, now: f64) {
+        self.draw_row(3, &self.practice_counters_text(state), config::colors::TEXT);
+        self.draw_practice_letter(6, state);
+        // The transient banner is composite-only: the Practice cache holds
+        // the static layer, so a banner window opening or expiring just
+        // changes the composite (the reference rebuilds its dynamic layer
+        // on the same predicates).
+        if let Some((text, color)) = self.practice_banner(state, rhythm, now) {
+            self.draw_banner(&text, color);
+        }
+    }
+
+    pub fn draw_practice_letter(&self, top_row: i32, state: &GameState) {
         if state.practice_letter.is_empty() {
             return;
         }
@@ -1967,7 +2216,7 @@ impl Renderer {
         self.draw_big_letters(top_row, &state.practice_letter, &[style], 0);
     }
 
-    fn draw_alphabet_chart(&self, start_row: i32, num_rows: i32, state: &GameState) {
+    fn draw_alphabet_chart(&self, start_row: i32, state: &GameState) {
         let free = state.practice_mode != "koch";
         let order = if free {
             "ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789"
@@ -1981,40 +2230,38 @@ impl Renderer {
         };
         let per_row = 6;
         let entry_cols = 13;
-        for r in 0..num_rows {
-            let cy = self.offset_y + (start_row + r) as f32 * self.char_h + self.char_h / 2.0;
-            for c in 0..per_row {
-                let idx = (r * per_row + c) as usize;
-                if idx >= order.len() {
-                    break;
+        // The labels and their marks never overlap. Draw by texture so the
+        // Pi doesn't switch between the glyph atlas and shapes at each cell.
+        for labels in [true, false] {
+            for (idx, letter) in order.chars().enumerate() {
+                let row = start_row + idx as i32 / per_row;
+                let col = 2 + idx as i32 % per_row * entry_cols;
+                let color = match (idx + 1).cmp(&learned) {
+                    std::cmp::Ordering::Equal => config::colors::AMBER,
+                    std::cmp::Ordering::Greater => {
+                        alpha(config::colors::HINT, if labels { 0.3 } else { 0.2 })
+                    }
+                    _ if labels => config::colors::TEXT,
+                    _ => config::colors::HINT,
+                };
+                if labels {
+                    self.draw_char_at(col, row, letter, color);
+                } else {
+                    self.draw_morse(
+                        self.offset_x + (col + 2) as f32 * self.char_w,
+                        self.offset_y + row as f32 * self.char_h + self.char_h / 2.0,
+                        morse::encode_char(letter).unwrap(),
+                        CHART_MORSE_UNIT,
+                        color,
+                    );
                 }
-                let letter = order[idx..idx + 1].chars().next().unwrap();
-                let col = 2 + c * entry_cols;
-                let mut lc = config::colors::TEXT;
-                let mut mc = config::colors::HINT;
-                if idx == learned - 1 {
-                    lc = config::colors::AMBER;
-                    mc = config::colors::AMBER;
-                } else if idx >= learned {
-                    lc = alpha(config::colors::HINT, 0.3);
-                    mc = alpha(config::colors::HINT, 0.2);
-                }
-                self.draw_char_at(col, start_row + r, letter, lc);
-                let code = morse::encode_char(letter).unwrap();
-                self.draw_morse(
-                    self.offset_x + (col + 2) as f32 * self.char_w,
-                    cy,
-                    code,
-                    CHART_MORSE_UNIT,
-                    mc,
-                );
             }
         }
     }
 
-    pub fn draw_playing(&self, state: &GameState) {
+    pub fn draw_playing(&self, state: &GameState, words: &WordGenerator) {
         self.draw_playing_static(state);
-        self.draw_playing_dynamic(state, macroquad::time::get_time() as f64);
+        self.draw_playing_dynamic(state, words, macroquad::time::get_time() as f64);
     }
 
     /// Everything except the two draining bars: cacheable, changes only on
@@ -2062,12 +2309,9 @@ impl Renderer {
         self.draw_row(5, &self.sep_light(), config::colors::BORDER);
         self.draw_row(11, &self.sep_light(), config::colors::BORDER);
         self.draw_row(12, &self.fmt("RECEIVER TAPE:"), config::colors::TEXT);
-        self.draw_paper_tape(Rect::new(
-            self.offset_x + 2.0 * self.char_w,
-            self.offset_y + 13.0 * self.char_h,
-            (self.cols - 4) as f32 * self.char_w,
-            3.0 * self.char_h,
-        ));
+        if state.current_state == State::Playing {
+            self.draw_paper_tape(self.tape_rect(13));
+        }
         self.draw_row(16, &self.sep_light(), config::colors::BORDER);
         self.draw_row(17, &self.fmt("TRANSMISSION LOG:"), config::colors::TEXT);
         let log_rect = Rect::new(
@@ -2083,7 +2327,210 @@ impl Renderer {
             config::colors::HINT,
         );
         self.draw_status_bar("", false);
+    }
 
+    /// The two bars that drain continuously: session time and the word fuse.
+    /// Drawn over the cached static layer every frame.
+    /// The transient one-line banner (Main._banner): a strip tinted at 15%
+    /// across row rows-6 with centered text.
+    pub fn draw_banner(&self, text: &str, color: Rgba) {
+        let row = self.rows - 6;
+        let y = self.offset_y + row as f32 * self.char_h;
+        draw_rectangle(
+            self.offset_x,
+            y,
+            self.cols as f32 * self.char_w,
+            self.char_h,
+            Color::new(
+                color[0] as f32 / 255.0,
+                color[1] as f32 / 255.0,
+                color[2] as f32 / 255.0,
+                0.15,
+            ),
+        );
+        let col = ((self.cols - text.chars().count() as i32) / 2).max(0);
+        self.draw_text_at(col, row, text, color);
+    }
+
+    /// The Playing banner queue, most important first (Main._draw_game_screen
+    /// "banners, most important first"). The state timestamps the controller
+    /// already sets; this only picks what to show.
+    pub fn playing_banner(
+        &self,
+        state: &GameState,
+        rhythm: &Rhythm,
+        now: f64,
+        abort: &AbortState,
+        scores: &HighScores,
+        words: &WordGenerator,
+    ) -> Option<(String, Rgba)> {
+        if now < abort.armed_until {
+            let text = if abort.by_morse {
+                "SEND SK ...-.- AGAIN TO ABORT (NOT SAVED)".to_string()
+            } else {
+                "PRESS ESC AGAIN TO ABORT THE SHIFT (NOT SAVED)".to_string()
+            };
+            return Some((text, config::colors::WRONG));
+        }
+        if state.level_change_time >= 0.0
+            && now - state.level_change_time < config::LEVEL_BANNER_SECONDS
+        {
+            let text = if state.level_up {
+                format!(
+                    "GOOD KEYING - LONGER WORDS ON THE LINE NOW ({} LETTERS)",
+                    4 + words.novice_level
+                )
+            } else {
+                "BACK TO SHORTER WORDS - KEEP GOING".to_string()
+            };
+            let color = if state.level_up {
+                config::colors::AMBER
+            } else {
+                config::colors::WARNING
+            };
+            return Some((text, color));
+        }
+        if state.speed_change_time >= 0.0
+            && now - state.speed_change_time < config::SPEED_BANNER_SECONDS
+        {
+            let pause = format!("LETTER PAUSE NOW {:.2}s", rhythm.letter_gap());
+            let text = if state.speed_change_faster {
+                format!("QRQ - THE LINE SPEEDS UP TO YOUR HAND - {pause}")
+            } else {
+                format!("QRS - THE LINE SLOWS DOWN FOR YOU - {pause}")
+            };
+            return Some((text, config::colors::MORSE));
+        }
+        if state.telegram_banner_time >= 0.0
+            && now - state.telegram_banner_time < config::TELEGRAM_BANNER_SECONDS
+        {
+            let tg = state.telegrams.last()?;
+            let text;
+            let color;
+            if tg.new {
+                text = format!(
+                    "DELIVERED: {} {} - NEW IN YOUR ARCHIVE ({}/{})",
+                    tg.year,
+                    tg.source,
+                    words.collected_telegram_count(scores, &state.nickname),
+                    words.telegram_count()
+                );
+                color = config::colors::AMBER;
+            } else if tg.delivered {
+                text = format!("TELEGRAM DELIVERED: {} {}", tg.year, tg.source);
+                color = config::colors::CORRECT;
+            } else if tg.sent == tg.total {
+                text = format!(
+                    "TELEGRAM REJECTED: {} ERRORS, {} ALLOWED - {} {}",
+                    tg.errors,
+                    GameController::TELEGRAM_MAX_ERRORS,
+                    tg.year,
+                    tg.source
+                );
+                color = config::colors::WARNING;
+            } else {
+                text = format!(
+                    "TELEGRAM {}/{} WORDS: {} {} - NOT FOR THE ARCHIVE",
+                    tg.sent, tg.total, tg.year, tg.source
+                );
+                color = config::colors::WARNING;
+            }
+            return Some((text, color));
+        }
+        let word_left = state.word_time_remaining(now);
+        if word_left <= 10.0 {
+            let critical = word_left <= 5.0;
+            let text = if critical {
+                format!("*** TIME CRITICAL: {}s ***", word_left as i64)
+            } else {
+                format!("** TIME LOW: {}s **", word_left as i64)
+            };
+            return Some((
+                text,
+                if critical {
+                    config::colors::WRONG
+                } else {
+                    config::colors::WARNING
+                },
+            ));
+        }
+        None
+    }
+
+    /// The Practice banner (Main._draw_practice_dynamic): the new-letter
+    /// banner wins over the speed banner in koch; other modes show only the
+    /// speed banner.
+    pub fn practice_banner(
+        &self,
+        state: &GameState,
+        rhythm: &Rhythm,
+        now: f64,
+    ) -> Option<(String, Rgba)> {
+        let speed = (state.speed_change_time >= 0.0
+            && now - state.speed_change_time < config::SPEED_BANNER_SECONDS)
+            .then(|| {
+                (
+                    if state.speed_change_faster {
+                        format!(
+                            "QRQ - THE LINE SPEEDS UP TO YOUR HAND - LETTER PAUSE NOW {:.2}s",
+                            rhythm.letter_gap()
+                        )
+                    } else {
+                        format!(
+                            "QRS - THE LINE SLOWS DOWN FOR YOU - LETTER PAUSE NOW {:.2}s",
+                            rhythm.letter_gap()
+                        )
+                    },
+                    config::colors::MORSE,
+                )
+            });
+        if state.practice_mode == "koch" {
+            if state.practice_new_letter_time >= 0.0
+                && now - state.practice_new_letter_time < config::NEW_LETTER_BANNER_SECONDS
+                && state.practice_level >= 1
+            {
+                let letter = GameController::KOCH_ORDER
+                    .chars()
+                    .nth(state.practice_level - 1)
+                    .unwrap();
+                return Some((
+                    format!("NEW CHARACTER LEARNED: {letter} - IT IS IN THE LESSON NOW"),
+                    config::colors::AMBER,
+                ));
+            }
+            return speed;
+        }
+        speed
+    }
+
+    pub fn draw_playing_dynamic(&self, state: &GameState, words: &WordGenerator, now: f64) {
+        self.draw_playing_panel(state);
+        self.draw_playing_fuse(state, now);
+        self.draw_playing_header(state, words);
+        self.draw_playing_word(state);
+        self.draw_playing_log(state, words);
+    }
+
+    /// Row 4 band: session bar, time, wpm, sent, errors, streak lamps.
+    /// Time-driven - the incremental composite redraws it every frame.
+    pub fn draw_playing_panel(&self, state: &GameState) {
+        let settings = config::difficulty_settings(&state.difficulty);
+        let t = state.time_remaining;
+        let t_color = self.time_color(t, [60.0, 30.0, 10.0]);
+        let full = settings.game_duration.max(t);
+        self.draw_segment_bar(
+            PANEL_COL_SESSION,
+            4,
+            SESSION_BAR_CELLS,
+            (t / full) as f32,
+            t_color,
+        );
+        self.draw_text_at(
+            PANEL_COL_SESSION + SESSION_BAR_CELLS + 1,
+            4,
+            &format!("{:3}s", t as i64),
+            t_color,
+        );
         let wpm = state.speed_wpm.round() as i64;
         self.draw_text_at(
             PANEL_COL_SPEED,
@@ -2133,40 +2580,10 @@ impl Renderer {
                 draw_circle(c.x, c.y, 6.0, rgba(alpha(config::colors::BORDER, 0.15)));
             }
         }
-
-        self.draw_text_at(
-            2,
-            6,
-            &format!(
-                "TELEGRAM #{:03} - KEY THIS WORD:",
-                state.transmission_log.len() + 1
-            ),
-            config::colors::TEXT,
-        );
-        self.draw_word(7, state);
-        self.draw_log_lines(state, log_rect);
     }
 
-    /// The two bars that drain continuously: session time and the word fuse.
-    /// Drawn over the cached static layer every frame.
-    pub fn draw_playing_dynamic(&self, state: &GameState, now: f64) {
-        let settings = config::difficulty_settings(&state.difficulty);
-        let t = state.time_remaining;
-        let t_color = self.time_color(t, [60.0, 30.0, 10.0]);
-        let full = settings.game_duration.max(t);
-        self.draw_segment_bar(
-            PANEL_COL_SESSION,
-            4,
-            SESSION_BAR_CELLS,
-            (t / full) as f32,
-            t_color,
-        );
-        self.draw_text_at(
-            PANEL_COL_SESSION + SESSION_BAR_CELLS + 1,
-            4,
-            &format!("{:3}s", t as i64),
-            t_color,
-        );
+    /// Row 10 band: the word fuse bar and its seconds text. Time-driven.
+    pub fn draw_playing_fuse(&self, state: &GameState, now: f64) {
         let word_left = state.word_time_remaining(now);
         let f_color = self.time_color(word_left, [10.0, 5.0, 2.0]);
         let n = state.current_word.len() as i32;
@@ -2185,6 +2602,269 @@ impl Renderer {
             &format!("{word_left:.1}s"),
             f_color,
         );
+    }
+
+    /// Row 6: the telegram header. Changes per word.
+    pub fn draw_playing_header(&self, state: &GameState, words: &WordGenerator) {
+        if state.mode == "telegram" {
+            if let Some(telegram) = &words.telegram {
+                if !words.telegram_words.is_empty() {
+                    self.draw_telegram_strip(&telegram.year, words);
+                }
+            }
+            return;
+        }
+        self.draw_text_at(
+            2,
+            6,
+            &format!(
+                "TELEGRAM #{:03} - KEY THIS WORD:",
+                state.transmission_log.len() + 1
+            ),
+            config::colors::TEXT,
+        );
+    }
+
+    fn draw_telegram_strip(&self, year: &str, words: &WordGenerator) {
+        let rect = Rect::new(
+            self.offset_x + 2.0 * self.char_w,
+            self.offset_y + 6.0 * self.char_h + 1.0,
+            (self.cols - 4) as f32 * self.char_w,
+            self.char_h - 2.0,
+        );
+        draw_rectangle(rect.x, rect.y, rect.w, rect.h, rgba(CARD_PAPER));
+        self.draw_tiled_texture(&self.paper_grain, rect);
+        let size = self.font_size;
+        let y = rect.center().y;
+        let faded = alpha(INK, 0.3);
+        let advance = self.advance(size);
+        let mut x = self.ink_text(rect.x + 6.0, y, year, size, INK_RED) + 2.0 * advance;
+        for (i, word) in words.telegram_words.iter().enumerate() {
+            use std::cmp::Ordering::*;
+            let position = (i as isize).cmp(&words.telegram_index);
+            let ink = match position {
+                Less => INK,
+                Equal => INK_BLUE,
+                Greater => faded,
+            };
+            if x + word.chars().count() as f32 * advance > rect.right() - 6.0 {
+                self.ink_text(x, y, "...", size, faded);
+                break;
+            }
+            let end = self.ink_text(x, y, word, size, ink);
+            if position == Equal {
+                draw_rectangle(x, rect.bottom() - 3.0, end - x, 2.0, rgba(INK_BLUE));
+            }
+            x = end + advance;
+        }
+    }
+
+    /// Rows 7..9: the keyed word letters, hints and halos. Per letter.
+    pub fn draw_playing_word(&self, state: &GameState) {
+        self.draw_word(7, state);
+    }
+
+    /// Rows 18..25: the transmission log. Per word.
+    pub fn draw_playing_log(&self, state: &GameState, words: &WordGenerator) {
+        let log_rect = Rect::new(
+            self.offset_x + 2.0 * self.char_w + 4.0,
+            self.offset_y + LOG_TOP_ROW as f32 * self.char_h + 2.0,
+            (self.cols - 4) as f32 * self.char_w - 8.0,
+            LOG_ROWS as f32 * self.char_h - LOG_ROLLER_H,
+        );
+        self.draw_log_lines(state, words, log_rect);
+    }
+
+    // ---- Playing region rects + content keys (incremental composite) ----
+
+    pub fn playing_panel_rect(&self) -> Rect {
+        Rect::new(
+            self.offset_x,
+            self.offset_y + 4.0 * self.char_h - 2.0,
+            self.cols as f32 * self.char_w,
+            2.0 * self.char_h,
+        )
+    }
+
+    pub fn playing_header_rect(&self) -> Rect {
+        Rect::new(
+            0.0,
+            self.offset_y + 6.0 * self.char_h - 2.0,
+            self.width,
+            self.char_h + 4.0,
+        )
+    }
+
+    pub fn playing_word_rect(&self) -> Rect {
+        Rect::new(
+            self.offset_x,
+            self.offset_y + 7.0 * self.char_h - 2.0,
+            self.cols as f32 * self.char_w,
+            2.7 * self.char_h,
+        )
+    }
+
+    pub fn playing_fuse_rect(&self) -> Rect {
+        Rect::new(
+            self.offset_x + self.char_w,
+            self.offset_y + 10.0 * self.char_h - 2.0,
+            (self.cols - 2) as f32 * self.char_w,
+            self.char_h + 4.0,
+        )
+    }
+
+    pub fn playing_log_rect(&self) -> Rect {
+        Rect::new(
+            self.offset_x + 2.0 * self.char_w,
+            self.offset_y + LOG_TOP_ROW as f32 * self.char_h,
+            (self.cols - 4) as f32 * self.char_w,
+            LOG_ROWS as f32 * self.char_h,
+        )
+    }
+
+    pub fn playing_header_key(&self, state: &GameState, words: &WordGenerator) -> String {
+        if state.mode == "telegram" {
+            return words
+                .telegram
+                .as_ref()
+                .map_or_else(String::new, |telegram| {
+                    format!(
+                        "{}|{}|{}",
+                        telegram.year, telegram.text, words.telegram_index
+                    )
+                });
+        }
+        format!("{}", state.transmission_log.len())
+    }
+
+    pub fn playing_word_key(&self, state: &GameState) -> String {
+        format!(
+            "{}|{}|{:?}|{}",
+            state.current_word,
+            state.current_letter_index,
+            state.letter_colors,
+            self.glow_generation()
+        )
+    }
+
+    pub fn playing_log_key(&self, state: &GameState) -> String {
+        let last = state
+            .transmission_log
+            .last()
+            .map(|entry| entry.word.as_str())
+            .unwrap_or("");
+        format!(
+            "{}|{}|{}",
+            state.transmission_log.len(),
+            last,
+            state.total_errors
+        )
+    }
+
+    /// The panel changes when its displayed text, bar cells, color or pips change.
+    pub fn playing_panel_key(&self, state: &GameState) -> String {
+        let settings = config::difficulty_settings(&state.difficulty);
+        let t = state.time_remaining;
+        let full = settings.game_duration.max(t);
+        let cells = ((t / full) as f32).clamp(0.0, 1.0) * SESSION_BAR_CELLS as f32;
+        let every = settings.streak_bonus_every_words as i32;
+        let lit = if state.bonus_time_received >= 0.0 {
+            every
+        } else {
+            state.streak_count as i32 % every
+        };
+        format!(
+            "{}|{}|{:?}|{}|{}|{}|{}",
+            t as i64,
+            cells.round() as i32,
+            self.time_color(t, [60.0, 30.0, 10.0]),
+            state.speed_wpm.round() as i64,
+            state.words_completed,
+            state.total_errors,
+            lit,
+        )
+    }
+
+    /// Rows 25..29: the living ether monitor (panel + teleprinter paper).
+    pub fn ether_region_rect(&self) -> Rect {
+        let region = self.ether_monitor_rect();
+        Rect::new(
+            region.x - 2.0,
+            region.y - 2.0,
+            region.w + 4.0,
+            region.h + 4.0,
+        )
+    }
+
+    /// A full-width morse input row (label + decoded + pending marks).
+    pub fn morse_row_rect(&self, row: i32) -> Rect {
+        Rect::new(
+            self.offset_x + self.char_w,
+            self.offset_y + row as f32 * self.char_h - 3.0,
+            (self.cols - 2) as f32 * self.char_w,
+            self.char_h + 6.0,
+        )
+    }
+
+    /// Row 8: the key-check verdict line.
+    pub fn ready_keycheck_rect(&self) -> Rect {
+        Rect::new(
+            self.offset_x,
+            self.offset_y + 8.0 * self.char_h - 2.0,
+            self.cols as f32 * self.char_w,
+            self.char_h + 4.0,
+        )
+    }
+
+    /// The records table overlay (draw_high_scores_dynamic's extent).
+    pub fn high_scores_table_rect(&self) -> Rect {
+        Rect::new(
+            self.offset_x + 3.0 * self.char_w,
+            self.offset_y + 3.0 * self.char_h + 6.0,
+            (self.cols - 6) as f32 * self.char_w,
+            (self.rows - 8) as f32 * self.char_h,
+        )
+    }
+
+    /// The three license cards band (lift offset and stamp included).
+    pub fn difficulty_cards_rect(&self) -> Rect {
+        Rect::new(
+            self.offset_x + 2.0 * self.char_w,
+            self.offset_y + 4.0 * self.char_h - CARD_LIFT_PX - 6.0,
+            (self.cols - 5) as f32 * self.char_w,
+            18.0 * self.char_h + CARD_LIFT_PX + 60.0,
+        )
+    }
+
+    /// The license card interior: typed callsign, renewal lines, cursor
+    /// and the examiner signature all live inside it.
+    pub fn nickname_card_rect(&self) -> Rect {
+        Rect::new(
+            self.offset_x + 10.0 * self.char_w,
+            self.offset_y + 4.0 * self.char_h,
+            (self.cols - 20) as f32 * self.char_w,
+            15.0 * self.char_h,
+        )
+    }
+
+    /// The menu selection lines band (draw_menu_selection's overlay).
+    pub fn menu_selection_rect(&self) -> Rect {
+        Rect::new(
+            self.offset_x + 2.0 * self.char_w,
+            self.offset_y + 17.0 * self.char_h,
+            62.0 * self.char_w,
+            6.8 * self.char_h,
+        )
+    }
+
+    /// The pending command marks row under the callsign card.
+    pub fn nickname_marks_rect(&self) -> Rect {
+        Rect::new(
+            self.offset_x + 16.0 * self.char_w,
+            self.offset_y + (self.rows - 6) as f32 * self.char_h - 3.0,
+            (self.cols - 18) as f32 * self.char_w,
+            self.char_h + 6.0,
+        )
     }
 
     fn letter_style(&self, state: &str, is_current: bool) -> (Rgba, Rgba, f32) {
@@ -2254,28 +2934,10 @@ impl Renderer {
             self.draw_glyph_centered(center, ch, size, color);
             return;
         }
-        let halo = if self.glow_material.is_some() {
-            self.glow_halos.borrow().get(&(ch, size)).copied()
-        } else {
-            None
-        };
-        if let Some(halo) = halo {
-            let pos = halo_glyph_pos(center, &halo);
-            draw_text_ex(
-                ch.to_string(),
-                pos.x,
-                pos.y,
-                TextParams {
-                    font: Some(&self.font),
-                    font_size: size,
-                    color: rgba(color),
-                    ..Default::default()
-                },
-            );
-        } else {
+        if self.glow_material.is_none() || !self.glow_halos.borrow().contains_key(&(ch, size)) {
             self.draw_glow_stack(center, ch, size, glow, strength);
-            self.draw_glyph_centered(center, ch, size, color);
         }
+        self.draw_glyph_centered(center, ch, size, color);
     }
 
     /// Render the halos queued by the last frame's neon draws into the
@@ -2322,6 +2984,9 @@ impl Renderer {
             }
         }
         set_default_camera();
+        if rendered > 0 {
+            self.glow_generation.set(self.glow_generation.get() + 1);
+        }
         if rendered > 0 && trace {
             eprintln!(
                 "trace: rendered {rendered} glow halos, cache {}",
@@ -2340,10 +3005,16 @@ impl Renderer {
     /// when composing inside a render target.)
     fn render_glow_halo(&self, ch: char, size: u16) -> Option<GlowHalo> {
         const PAD: f32 = 13.0; // widest ring (11) + AA/rounding slack
-        let text = ch.to_string();
-        let dims = measure_text(&text, Some(&self.font), size, 1.0);
-        let (line_height, ascent) = self.line_metrics(size);
-        let w = (dims.width + 2.0 * PAD).ceil().max(1.0);
+        let (glyph_w, line_height, ascent) = self
+            .atlas
+            .get(size)
+            .and_then(|sa| Some((sa.advance(ch)?, sa.height, sa.ascent)))
+            .unwrap_or_else(|| {
+                let width = measure_text(ch.to_string(), Some(&self.font), size, 1.0).width;
+                let (height, ascent) = self.line_metrics(size);
+                (width, height, ascent)
+            });
+        let w = (glyph_w + 2.0 * PAD).ceil().max(1.0);
         let h = (line_height + 2.0 * PAD).ceil().max(1.0);
         let mut cursor = self.glow_cursor.borrow_mut();
         if cursor.0 + w > GLOW_ATLAS_SIZE as f32 {
@@ -2368,9 +3039,9 @@ impl Renderer {
         self.draw_glow_stack(center, ch, size, [255, 255, 255, 255], 1.0);
         Some(GlowHalo {
             slot,
-            gx: (center.x - dims.width / 2.0).round() - slot.x,
+            gx: (center.x - glyph_w / 2.0).round() - slot.x,
             gy: (center.y - line_height / 2.0 + ascent).round() - slot.y,
-            glyph_w: dims.width,
+            glyph_w,
             line_height,
             ascent,
         })
@@ -2589,12 +3260,92 @@ impl Renderer {
         out
     }
 
-    fn draw_log_lines(&self, state: &GameState, paper: Rect) {
+    fn telegram_log_lines(
+        &self,
+        state: &GameState,
+        words: &WordGenerator,
+        width: i32,
+    ) -> Vec<Vec<(i32, String, Rgba)>> {
+        const TEXT_COL: i32 = 6;
+        let entries = &state.transmission_log;
+        let completed = state
+            .telegrams
+            .iter()
+            .map(|tg| (&tg.year, &tg.source, tg.total, Some(tg)));
+        let current = words
+            .telegram
+            .iter()
+            .map(|tg| (&tg.year, &tg.source, entries.len(), None));
+        let mut lines = Vec::new();
+        let mut start = 0;
+        for (year, source, total, result) in completed.chain(current) {
+            let end = (start + total).min(entries.len());
+            if start == end && result.is_none() {
+                break;
+            }
+            let mut parts = vec![(0, year.clone(), INK_RED)];
+            let mut col = TEXT_COL;
+            for entry in &entries[start..end] {
+                let len = entry.word.chars().count() as i32;
+                if col > TEXT_COL && col + len > width {
+                    lines.push(std::mem::take(&mut parts));
+                    col = TEXT_COL;
+                }
+                let ink = if entry.sent {
+                    INK
+                } else {
+                    alpha(INK_RED, 0.55)
+                };
+                parts.push((col, entry.word.clone(), ink));
+                col += len + 1;
+            }
+            start = end;
+            if let Some(tg) = result {
+                let (status, ink) = if tg.delivered {
+                    (
+                        if tg.new {
+                            "NEW! DELIVERED"
+                        } else {
+                            "DELIVERED"
+                        }
+                        .to_owned(),
+                        INK_GREEN,
+                    )
+                } else if tg.sent == tg.total {
+                    (format!("{} ERRORS - REJECTED", tg.errors), INK_RED)
+                } else {
+                    (
+                        format!("{}/{} WORDS - INCOMPLETE", tg.sent, tg.total),
+                        INK_AMBER,
+                    )
+                };
+                let status_col = width - status.len() as i32;
+                let sender = format!("- {source}");
+                let sender_len = sender.chars().count() as i32;
+                if col + sender_len > status_col - 2 && col > status_col - 1 {
+                    lines.push(std::mem::take(&mut parts));
+                    col = TEXT_COL;
+                }
+                if col + sender_len <= status_col - 2 {
+                    parts.push((col, sender, alpha(INK, 0.35)));
+                }
+                parts.push((status_col, status, ink));
+            }
+            lines.push(parts);
+        }
+        lines
+    }
+
+    fn draw_log_lines(&self, state: &GameState, words: &WordGenerator, paper: Rect) {
         let small = self.font_size;
         let advance = self.advance(small);
         let line_h = paper.h / LOG_LINES as f32;
         let pl = paper.x + 12.0;
-        let lines = self.word_log_lines(state);
+        let lines = if state.mode == "telegram" {
+            self.telegram_log_lines(state, words, ((paper.w - 24.0) / advance) as i32)
+        } else {
+            self.word_log_lines(state)
+        };
         if lines.is_empty() {
             let y = paper.y + 2.0 + (line_h - 2.0) * (LOG_LINES as f32 - 1.0 + 0.45);
             self.ink_text(
@@ -2622,6 +3373,13 @@ impl Renderer {
     }
 
     pub fn draw_ready(&self, state: &GameState) {
+        self.draw_ready_static(state);
+        self.draw_ready_dynamic(state);
+    }
+
+    /// The key-check frame, phase steps and the static tape: cacheable;
+    /// changes only when the connection phase advances.
+    pub fn draw_ready_static(&self, state: &GameState) {
         self.draw_static_frame();
         self.draw_row(0, &self.border_top(), config::colors::BORDER);
         let left = "KEY CHECK - BEFORE THE SHIFT";
@@ -2673,25 +3431,9 @@ impl Renderer {
                 self.draw_text_at(52, row, "<", config::colors::TITLE);
             }
         }
-        if !state.key_check_text.is_empty() {
-            self.draw_row(
-                8,
-                &self.fmt(&state.key_check_text),
-                if state.key_check_ok {
-                    config::colors::CORRECT
-                } else {
-                    config::colors::AMBER
-                },
-            );
-        }
         self.draw_row(10, &self.sep_light(), config::colors::BORDER);
         self.draw_row(11, &self.fmt("RECEIVER TAPE:"), config::colors::TEXT);
-        self.draw_paper_tape(Rect::new(
-            self.offset_x + 2.0 * self.char_w,
-            self.offset_y + 12.0 * self.char_h,
-            (self.cols - 4) as f32 * self.char_w,
-            3.0 * self.char_h,
-        ));
+        self.draw_paper_tape(self.tape_rect(12));
         self.draw_row(15, &self.sep_light(), config::colors::BORDER);
         self.draw_row(
             16,
@@ -2740,6 +3482,104 @@ impl Renderer {
         self.draw_status_bar("", false);
     }
 
+    /// The live key-check verdict line (row 8): changes per key press;
+    /// drawn on the composite over the cached static layer.
+    pub fn draw_ready_dynamic(&self, state: &GameState) {
+        if !state.key_check_text.is_empty() {
+            self.draw_row(
+                8,
+                &self.fmt(&state.key_check_text),
+                if state.key_check_ok {
+                    config::colors::CORRECT
+                } else {
+                    config::colors::AMBER
+                },
+            );
+        }
+    }
+
+    /// The tape's rect: TAPE_ROWS rows starting at the screen's tape row
+    /// (Playing 13, Practice/Ready 12), 2 columns in from each side.
+    pub fn tape_rect(&self, top_row: i32) -> Rect {
+        Rect::new(
+            self.offset_x + 2.0 * self.char_w,
+            self.offset_y + top_row as f32 * self.char_h,
+            (self.cols - 4) as f32 * self.char_w,
+            3.0 * self.char_h,
+        )
+    }
+
+    // Dynamic-region rects for the incremental CRT composite (App::draw).
+    // Generous by construction: each restore blit must cover every pixel
+    // that region's redraw can lay down (glow halos, the lamp, labels).
+
+    /// The School counters row (draw_row 3, padded to the layout width).
+    pub fn practice_counters_rect(&self) -> Rect {
+        Rect::new(
+            self.offset_x + 2.0 * self.char_w,
+            self.offset_y + 3.0 * self.char_h - 2.0,
+            (self.cols - 4) as f32 * self.char_w,
+            self.char_h + 4.0,
+        )
+    }
+
+    /// Rows 5..9: the big letters, their morse hints and the glow halos.
+    pub fn practice_letter_rect(&self) -> Rect {
+        Rect::new(
+            self.offset_x,
+            self.offset_y + 5.0 * self.char_h,
+            self.cols as f32 * self.char_w,
+            4.5 * self.char_h,
+        )
+    }
+
+    /// The full-width transient banner row.
+    pub fn banner_rect(&self) -> Rect {
+        Rect::new(
+            self.offset_x,
+            self.offset_y + (self.rows - 6) as f32 * self.char_h - 2.0,
+            self.cols as f32 * self.char_w,
+            self.char_h + 4.0,
+        )
+    }
+
+    /// tape_rect inflated for what rides outside it: the TX lamp above
+    /// the top edge, the decoded labels below the bottom one.
+    pub fn tape_region_rect(&self, top_row: i32) -> Rect {
+        let rect = self.tape_rect(top_row);
+        Rect::new(
+            rect.x - 4.0,
+            rect.y - 1.5 * self.char_h,
+            rect.w + 8.0,
+            rect.h + 2.0 * self.char_h,
+        )
+    }
+
+    /// The three status lamps; None before the status bar recorded its
+    /// layout (the draw call no-ops on the same condition).
+    pub fn status_leds_rect(&self) -> Option<Rect> {
+        let col = self.status_led_col.get();
+        if col < 0 {
+            return None;
+        }
+        Some(Rect::new(
+            self.offset_x + (col - 2) as f32 * self.char_w,
+            self.offset_y + (self.rows - 2) as f32 * self.char_h,
+            16.0 * self.char_w,
+            2.0 * self.char_h,
+        ))
+    }
+
+    /// Leave the rightmost modem lamp outside the clock's restore rect.
+    pub fn status_clock_rect(&self) -> Rect {
+        Rect::new(
+            self.offset_x + (self.cols - 8) as f32 * self.char_w,
+            self.offset_y + (self.rows - 2) as f32 * self.char_h,
+            8.0 * self.char_w,
+            2.0 * self.char_h,
+        )
+    }
+
     fn draw_paper_tape(&self, rect: Rect) {
         let paper_top = 12.0;
         let paper_h = 30.0;
@@ -2747,8 +3587,6 @@ impl Renderer {
         let head_gap = 46.0;
         let paper = [196, 182, 148, 255];
         let paper_edge = [150, 136, 104, 255];
-        let ink = [40, 36, 70, 255];
-        let metal = [78, 80, 90, 255];
         let metal_light = [150, 152, 162, 255];
         let shadow = Color::new(0.0, 0.0, 0.0, 0.4);
         let mid = rect.y + paper_top + paper_h / 2.0;
@@ -2764,7 +3602,7 @@ impl Renderer {
             rect.y + paper_top,
             x1 - x0,
             2.0,
-            Color::new(1.0, 1.0, 1.0, 0.22),
+            Color::new(1.0, 1.1, 1.0, 0.22),
         );
         draw_rectangle(
             x0,
@@ -2780,86 +3618,175 @@ impl Renderer {
             1.0,
             rgba(paper_edge),
         );
-        let roll_angle: f32 = 0.0;
-        for y in [rect.y + paper_top - 5.0, rect.y + paper_top + paper_h + 5.0] {
-            let c = vec2(head_x + 18.0, y);
-            draw_circle(c.x + 1.0, c.y + 2.0, 6.0, shadow);
-            draw_circle(c.x, c.y, 6.0, rgba(metal));
-            self.draw_arc_segment(c, 5.5, 0.0, std::f32::consts::TAU, 1.0, rgba(metal_light));
-            let dot = c + vec2(roll_angle.cos(), roll_angle.sin()) * 3.0;
-            draw_circle(dot.x, dot.y, 1.2, rgba(metal_light));
-        }
-        let tip = vec2(head_x, mid);
-        let arm = tip + vec2(-18.0, -26.0);
-        draw_line(
-            arm.x + 1.0,
-            arm.y + 3.0,
-            tip.x + 1.0,
-            tip.y + 3.0,
-            4.0,
-            shadow,
-        );
-        draw_line(arm.x, arm.y, tip.x, tip.y, 3.0, rgba(metal_light));
-        draw_circle(arm.x, arm.y, 4.0, rgba(metal));
-        draw_circle(tip.x, tip.y, 2.0, rgba(metal_light));
+        // TX label: static glyphs beside the lamp sprite (the lamp itself
+        // changes with the key and rides the live layer).
         let lamp = vec2(rect.x + rect.w - 24.0, rect.y - self.char_h / 2.0);
         let lamp_text = alpha(metal_light, 0.9);
         self.draw_glyph_centered(lamp - vec2(30.0, 0.0), 'T', self.font_size, lamp_text);
         self.draw_glyph_centered(lamp - vec2(18.0, 0.0), 'X', self.font_size, lamp_text);
-        draw_circle(lamp.x, lamp.y, 7.0, rgba([70, 20, 18, 255]));
-        self.draw_arc_segment(lamp, 7.5, 0.0, std::f32::consts::TAU, 1.5, rgba(metal));
-        self.draw_reel(left_reel, 0.0);
-        self.draw_reel(right_reel, 0.0);
+        let _ = (head_x,);
+    }
+
+    /// The moving layer of the morse register: ink marks, decoded labels
+    /// and the TX lamp, drawn over the cached rest picture (draw_paper_tape)
+    /// while the tape is active. The rest of the mechanism (paper, reels,
+    /// rollers, stylus arm, lamp bezel) stays on the static layer: its
+    /// moving parts need per-frame arc redraws, which is the Pi 1B's slow
+    /// path, so the port animates only what carries the feed — the ink.
+    pub fn draw_paper_tape_live(&self, rect: Rect, tape: &crate::tape::PaperTape, now: f64) {
+        let paper_top = crate::tape::PAPER_TOP;
+        let paper_h = crate::tape::PAPER_H;
+        let reel_r = crate::tape::REEL_R;
+        let head_gap = crate::tape::HEAD_GAP;
+        let ink = [40, 36, 70, 255];
+        let mid = rect.y + paper_top + paper_h / 2.0;
+        let left_reel = vec2(rect.x + reel_r + 6.0, mid);
+        let right_reel = vec2(rect.x + rect.w - reel_r - 6.0, mid);
+        let head_x = right_reel.x - reel_r - head_gap;
+        let x0 = left_reel.x;
+        let x1 = right_reel.x;
+
+        // Fibre specks travelling with the paper (PaperTape.gd's specks:
+        // hash table exported from the reference, see tape::speckle_hash).
+        let scroll = now * crate::tape::SPEED;
+        let speck_spacing = 23.0_f64;
+        let k0 = (scroll / speck_spacing).floor();
+        let count = ((head_x - x0) as f64 / speck_spacing) as i64 + 3;
+        let speck_edge = [150, 136, 104, 255];
+        for k in k0 as i64..k0 as i64 + count {
+            let k = k.max(0) as usize;
+            let x = head_x as f64 - (scroll - k as f64 * speck_spacing);
+            if x < x0 as f64 || x > x1 as f64 {
+                continue;
+            }
+            let h = crate::tape::speckle_hash(k);
+            let y = rect.y + paper_top + 3.0 + (h % 24) as f32;
+            let w = 1.0 + ((h >> 8) % 2) as f32;
+            draw_rectangle(x as f32, y, w, 1.0, rgba(alpha(speck_edge, 0.5)));
+        }
+
+        // Ink marks: x of an instant t is where that bit of paper is now.
+        // Clipped at the take-up reel's edge; the reference draws the reels
+        // over the strip ends for the same effect.
+        let reel_edge = left_reel.x + reel_r;
+        for &(t_down, t_up) in tape.marks() {
+            let t_up = if t_up >= 0.0 { t_up } else { now };
+            let mx0 = (head_x as f64 - (now - t_down) * crate::tape::SPEED).max(reel_edge as f64);
+            let mx1 = head_x as f64 - (now - t_up) * crate::tape::SPEED;
+            if mx1 > reel_edge as f64 {
+                draw_rectangle(
+                    mx0 as f32,
+                    mid - crate::tape::MARK_H / 2.0,
+                    ((mx1 - mx0) as f32).max(2.0),
+                    crate::tape::MARK_H,
+                    rgba(ink),
+                );
+            }
+        }
+
+        // Decoded letters under the paper (or DOT / DASH on the key check),
+        // centered on their letter's marks.
+        let adv = self.advance(self.font_size);
+        for (t, text, color) in tape.labels() {
+            let x = head_x as f64 - (now - t) * crate::tape::SPEED;
+            if x > (left_reel.x + reel_r) as f64 {
+                let len = text.chars().count() as f64;
+                for (i, ch) in text.chars().enumerate() {
+                    let cx = x as f32 + (i as f32 - (len as f32 - 1.0) / 2.0) * adv;
+                    self.draw_glyph_centered(
+                        vec2(cx, rect.y + paper_top + paper_h + 16.0),
+                        ch,
+                        self.font_size,
+                        *color,
+                    );
+                }
+            }
+        }
+
+        // The moving mechanism: Godot-drawn frame sheets (see
+        // tools/capture_reference.gd --export-tape), one frame index per
+        // rotation rate. Blitting avoids re-rasterizing the arcs per
+        // frame and matches the reference pixels exactly.
+        const TAU_F: f64 = std::f32::consts::TAU as f64;
+        let reel_frame = ((scroll / crate::tape::REEL_R as f64)
+            * (crate::tape::TAPE_FRAMES as f64 / TAU_F))
+            .round() as i64
+            % crate::tape::TAPE_FRAMES as i64;
+        let roll_frame = ((scroll / 5.0) * (crate::tape::TAPE_FRAMES as f64 / TAU_F)).round()
+            as i64
+            % crate::tape::TAPE_FRAMES as i64;
+        let inking = tape.inking();
+        self.draw_sheet_frame(
+            &self.tape.reel,
+            (72, 72),
+            12,
+            reel_frame as usize,
+            vec2(36.0, 36.0),
+            left_reel,
+        );
+        self.draw_sheet_frame(
+            &self.tape.reel,
+            (72, 72),
+            12,
+            reel_frame as usize,
+            vec2(36.0, 36.0),
+            right_reel,
+        );
+        for y in [rect.y + paper_top - 5.0, rect.y + paper_top + paper_h + 5.0] {
+            let c = vec2(head_x + 18.0, y);
+            self.draw_sheet_frame(
+                &self.tape.roller,
+                (24, 24),
+                12,
+                roll_frame as usize,
+                vec2(12.0, 12.0),
+                c,
+            );
+        }
+        let tip = vec2(head_x, mid);
+        self.draw_sheet_frame(
+            &self.tape.stylus,
+            (56, 48),
+            2,
+            if inking { 1 } else { 0 },
+            vec2(24.0, 40.0),
+            tip,
+        );
+        let lamp = vec2(rect.x + rect.w - 24.0, rect.y - self.char_h / 2.0);
+        self.draw_sheet_frame(
+            &self.tape.lamp,
+            (24, 24),
+            2,
+            if inking { 1 } else { 0 },
+            vec2(12.0, 12.0),
+            lamp,
+        );
         let _ = ink;
     }
 
-    fn draw_reel(&self, c: Vec2, angle: f32) {
-        let paper = [196, 182, 148, 255];
-        let paper_edge = [150, 136, 104, 255];
-        let metal = [78, 80, 90, 255];
-        let metal_light = [150, 152, 162, 255];
-        let shadow = Color::new(0.0, 0.0, 0.0, 0.4);
-        let reel_r = 28.0;
-        draw_circle(c.x + 2.0, c.y + 4.0, reel_r, shadow);
-        draw_circle(c.x, c.y, reel_r, rgba(metal));
-        self.draw_arc_segment(
-            c,
-            reel_r - 1.0,
-            0.0,
-            std::f32::consts::TAU,
-            1.5,
-            rgba(metal_light),
+    /// Blit one sprite-sheet cell so the cell's anchor
+    /// point lands on at (integer-aligned like the reference).
+    fn draw_sheet_frame(
+        &self,
+        sheet: &Texture2D,
+        (width, height): (u32, u32),
+        cols: u32,
+        frame: usize,
+        anchor: Vec2,
+        at: Vec2,
+    ) {
+        let col = (frame % cols as usize) as f32 * width as f32;
+        let row = (frame / cols as usize) as f32 * height as f32;
+        draw_texture_ex(
+            sheet,
+            (at.x - anchor.x).round(),
+            (at.y - anchor.y).round(),
+            WHITE,
+            DrawTextureParams {
+                source: Some(Rect::new(col, row, width as f32, height as f32)),
+                ..Default::default()
+            },
         );
-        draw_circle(c.x, c.y, reel_r * 0.78, rgba(paper));
-        for i in 0..4 {
-            let r = reel_r * (0.42 + 0.09 * i as f32);
-            let a0 = angle + i as f32 * 1.7;
-            self.draw_arc_segment(
-                c,
-                r,
-                a0,
-                a0 + std::f32::consts::TAU * 0.8,
-                1.0,
-                rgba(alpha(paper_edge, 0.7)),
-            );
-        }
-        draw_circle(c.x, c.y, reel_r * 0.3, rgba(metal));
-        self.draw_arc_segment(
-            c,
-            reel_r * 0.3,
-            0.0,
-            std::f32::consts::TAU,
-            1.0,
-            rgba(metal_light),
-        );
-        for k in 0..3 {
-            let p = c + vec2(
-                (angle + k as f32 * std::f32::consts::TAU / 3.0).cos(),
-                (angle + k as f32 * std::f32::consts::TAU / 3.0).sin(),
-            ) * reel_r
-                * 0.16;
-            draw_circle(p.x, p.y, 2.2, rgba([30, 30, 36, 255]));
-        }
     }
 
     fn draw_key_picture(&self, top: i32, bottom: i32, key_is_down: bool) {
@@ -3244,7 +4171,7 @@ impl Renderer {
         }
     }
 
-    fn draw_duty_sheet(&self, state: &GameState, scores: &HighScores) {
+    fn draw_duty_sheet(&self, scores: &HighScores) {
         let top = self.offset_y + 17.0 * self.char_h + 2.0;
         let rect = Rect::new(
             self.offset_x + 2.0 * self.char_w + 4.0,
@@ -3290,6 +4217,49 @@ impl Renderer {
             rgba(alpha(INK, 0.35)),
         );
 
+        for (i, class) in scores::TABLES.iter().enumerate() {
+            let ly = row_y(i as i32 + 2);
+            let cx = mid + advance;
+            self.ink_text(cx, ly, config::class_name(class), small, alpha(INK, 0.6));
+            let best = scores.best_per_operator(class, Some(1));
+            if best.is_empty() {
+                self.ink_text(cx + 13.0 * advance, ly, "- OPEN -", small, alpha(INK, 0.4));
+                continue;
+            }
+            let entry = best[0];
+            let name: String = entry.nickname.to_uppercase().chars().take(10).collect();
+            self.ink_text(cx + 13.0 * advance, ly, &name, small, INK_BLUE);
+            let words = if *class == "telegram" {
+                format!("{} TELEGR.", scores::points(entry))
+            } else {
+                format!("{} WORDS", scores::points(entry))
+            };
+            self.ink_text(right - words.len() as f32 * advance, ly, &words, small, INK);
+        }
+
+        y = row_y(6);
+        draw_rectangle(left, y - 12.0, right - left, 1.0, rgba(alpha(INK, 0.45)));
+        let key_hint = "KEY: ... START  .-. SCHOOL  .-.. LOG";
+        self.ink_text(
+            right - key_hint.len() as f32 * advance,
+            y,
+            key_hint,
+            small,
+            alpha(INK, 0.5),
+        );
+    }
+
+    /// The duty sheet's ORDERS lines and the selected item's note: the
+    /// selection changes per menu key, so these are composite-only,
+    /// redrawn over the cached static sheet.
+    pub fn draw_menu_selection(&self, state: &GameState) {
+        let small = self.font_size;
+        let advance = self.advance(small);
+        let sheet_x = self.offset_x + 2.0 * self.char_w + 4.0;
+        let left = sheet_x + 18.0;
+        let mid = sheet_x + 42.0 * advance;
+        let top = self.offset_y + 17.0 * self.char_h + 2.0;
+        let row_y = |i: i32| top + (i as f32 + 0.5) * self.char_h - 1.0;
         for (i, option) in state.menu_options.iter().enumerate() {
             let ly = row_y(i as i32 + 2);
             let selected = i == state.selected_menu_index;
@@ -3317,29 +4287,7 @@ impl Renderer {
             );
             self.ink_text(key_x, ly, option.key, small, INK_RED);
         }
-
-        for (i, class) in scores::TABLES.iter().enumerate() {
-            let ly = row_y(i as i32 + 2);
-            let cx = mid + advance;
-            self.ink_text(cx, ly, config::class_name(class), small, alpha(INK, 0.6));
-            let best = scores.best_per_operator(class, Some(1));
-            if best.is_empty() {
-                self.ink_text(cx + 13.0 * advance, ly, "- OPEN -", small, alpha(INK, 0.4));
-                continue;
-            }
-            let entry = best[0];
-            let name: String = entry.nickname.to_uppercase().chars().take(10).collect();
-            self.ink_text(cx + 13.0 * advance, ly, &name, small, INK_BLUE);
-            let words = if *class == "telegram" {
-                format!("{} TELEGR.", scores::points(entry))
-            } else {
-                format!("{} WORDS", scores::points(entry))
-            };
-            self.ink_text(right - words.len() as f32 * advance, ly, &words, small, INK);
-        }
-
-        y = row_y(6);
-        draw_rectangle(left, y - 12.0, right - left, 1.0, rgba(alpha(INK, 0.45)));
+        let y = row_y(6);
         let selected = &state.menu_options[state.selected_menu_index];
         self.ink_text(
             left,
@@ -3347,14 +4295,6 @@ impl Renderer {
             &format!("> {}", selected.note),
             small,
             alpha(INK, 0.65),
-        );
-        let key_hint = "KEY: ... START  .-. SCHOOL  .-.. LOG";
-        self.ink_text(
-            right - key_hint.len() as f32 * advance,
-            y,
-            key_hint,
-            small,
-            alpha(INK, 0.5),
         );
     }
 
@@ -3453,15 +4393,15 @@ impl Renderer {
             "KEY OFFLINE"
         };
         let prefix = format!("MORSE BBS | CONNECTED | ANSI-BBS | 9600 BAUD | {key_str} |");
+        // The clock is NOT baked: its cells keep their place in the layout
+        // math, but the time text is a composite overlay (draw_status_clock)
+        // so the cache does not go stale every minute.
         let avail = self.cols - 4 - prefix.len() as i32 - time_str.len() as i32;
-        let mut content = format!("{prefix}{}{time_str}", " ".repeat(avail.max(0) as usize));
+        let mut content = format!("{prefix}{}", " ".repeat(avail.max(0) as usize));
         let pad = avail - STATUS_LEDS.len() as i32 - 2;
         let mut status_led_col = -1;
         if pad >= 1 {
-            content = format!(
-                "{prefix}{}{STATUS_LEDS}  {time_str}",
-                " ".repeat(pad as usize)
-            );
+            content = format!("{prefix}{}{STATUS_LEDS}  ", " ".repeat(pad as usize));
             status_led_col = 2 + prefix.len() as i32 + pad;
         }
         if footer.is_empty() {
@@ -3477,39 +4417,9 @@ impl Renderer {
             rgba(config::colors::STATUS_BG),
         );
         self.draw_row(status_row, &self.fmt(&content), config::colors::STATUS_TEXT);
-        if status_led_col >= 0 {
-            let y = self.offset_y + status_row as f32 * self.char_h + self.char_h / 2.0;
-            let lamps = [false, false, true];
-            let colors = [
-                Color::new(1.0, 0.85, 0.3, 1.0),
-                Color::new(0.45, 1.0, 0.45, 1.0),
-                Color::new(0.45, 1.0, 0.45, 1.0),
-            ];
-            for i in 0..3 {
-                let c = vec2(
-                    self.offset_x
-                        + (status_led_col + i * 4) as f32 * self.char_w
-                        + 2.5 * self.char_w,
-                    y,
-                );
-                draw_circle(
-                    c.x,
-                    c.y,
-                    self.char_h * 0.24,
-                    Color::new(0.0, 0.0, 0.0, 0.45),
-                );
-                if lamps[i as usize] {
-                    let color = colors[i as usize];
-                    draw_circle(
-                        c.x,
-                        c.y,
-                        self.char_h * 0.34,
-                        Color::new(color.r, color.g, color.b, 0.3),
-                    );
-                    draw_circle(c.x, c.y, self.char_h * 0.18, color);
-                }
-            }
-        }
+        // The modem lamps themselves are dynamic (draw_status_leds); the
+        // static bar only reserves their place and records the column.
+        self.status_led_col.set(status_led_col);
         self.draw_row(
             status_row + 1,
             &self.border_bottom(),
@@ -3517,19 +4427,171 @@ impl Renderer {
         );
     }
 
-    fn draw_ether_monitor(&self) {
-        let top = self.offset_y + 25.0 * self.char_h + 3.0;
-        let h = (self.rows - 3 - 25) as f32 * self.char_h - 8.0;
+    /// Port of Main._draw_status_leds: TX while the key is down, RX while
+    /// a station keys in the passband, CD always — we're connected. The
+    /// bar's text is static; only the circles are drawn on the dynamic
+    /// layer (over the cached bar, so the unlit bases are redrawn each
+    /// composite).
+    pub fn draw_status_leds(&self, tx: bool, rx: bool) {
+        let status_led_col = self.status_led_col.get();
+        if status_led_col < 0 {
+            return;
+        }
+        let y = self.offset_y + (self.rows - 2) as f32 * self.char_h + self.char_h / 2.0;
+        let lamps = [tx, rx, true];
+        let colors = [
+            Color::new(1.0, 0.85, 0.3, 1.0),
+            Color::new(0.45, 1.0, 0.45, 1.0),
+            Color::new(0.45, 1.0, 0.45, 1.0),
+        ];
+        for i in 0..3 {
+            let c = vec2(
+                self.offset_x + (status_led_col + i * 4) as f32 * self.char_w + 2.5 * self.char_w,
+                y,
+            );
+            draw_circle(
+                c.x,
+                c.y,
+                self.char_h * 0.24,
+                Color::new(0.0, 0.0, 0.0, 0.45),
+            );
+            if lamps[i as usize] {
+                let color = colors[i as usize];
+                draw_circle(
+                    c.x,
+                    c.y,
+                    self.char_h * 0.34,
+                    Color::new(color.r, color.g, color.b, 0.3),
+                );
+                draw_circle(c.x, c.y, self.char_h * 0.18, color);
+            }
+        }
+    }
+
+    /// The ether monitor's sub-rects, shared by the base bake and the
+    /// live draw.
+    fn ether_panel_geom(&self, region: Rect) -> (Rect, Rect, Rect, Rect, Rect) {
+        let top = region.y;
+        let h = region.h;
+        let panel = Rect::new(region.x, top, 30.0 * self.char_w, h);
+        let dial = Rect::new(panel.x + 14.0, panel.y + 8.0, panel.w - 28.0, h * 0.42);
+        let meter = Rect::new(
+            panel.x + 14.0,
+            dial.y + dial.h + 6.0,
+            120.0,
+            panel.y + panel.h - dial.y - dial.h - 12.0,
+        );
+        let paper = Rect::new(
+            panel.x + panel.w + 18.0,
+            top,
+            self.offset_x + (self.cols - 2) as f32 * self.char_w - panel.x - panel.w - 26.0,
+            h - 16.0 + 2.0,
+        );
+        let roller = Rect::new(
+            paper.x - 10.0,
+            paper.y + paper.h - 4.0,
+            paper.w + 20.0,
+            16.0,
+        );
+        (panel, dial, meter, paper, roller)
+    }
+
+    /// Bakes the ether monitor's static base (everything that only changes
+    /// with the screen size or the dial's glow step) into its own target.
+    /// Call at the frame-top safe point, before any camera is set — a
+    /// mid-scene camera switch drops the rest of the scene to the wrong
+    /// target. Returns true when it (re)baked so the caller forces one
+    /// composite with the fresh base.
+    pub fn ensure_ether_panel_base(&self, glow: f64) -> bool {
+        if !self.ether_panel_cached {
+            return false;
+        }
+        let region = self.ether_monitor_rect();
+        let key = format!(
+            "{}x{}:{}",
+            region.w as i32,
+            region.h as i32,
+            (glow * 30.0).round() as i32
+        );
+        let old = self.ether_base_key.take();
+        if old == key {
+            self.ether_base_key.set(old);
+            return false;
+        }
+        self.ether_base_key.set(key);
+        set_camera(&Camera2D {
+            render_target: Some(self.ether_base_rt.clone()),
+            zoom: vec2(2.0 / region.w, -2.0 / region.h),
+            target: region.point().floor() + region.size() / 2.0,
+            ..Default::default()
+        });
+        clear_background(BLANK);
+        self.draw_ether_panel_base(glow as f32);
+        set_default_camera();
+        true
+    }
+
+    /// Bakes ink over the opaque paper when the
+    /// printing changes (a character copied, the cursor blink, the
+    /// receiver toggled). Same safe-point contract as
+    /// ensure_ether_panel_base. The lines are per-glyph draws — too many
+    /// to redraw at the keying-driven composite rate on the Pi 1B — while
+    /// a bake happens only when a new character lands (a few per second
+    /// at station WPM). Returns true when it (re)baked.
+    pub fn ensure_ether_paper(&self, ether: &Ether, now: f64) -> bool {
+        if !self.ether_panel_cached {
+            return false;
+        }
+        let region = self.ether_monitor_rect();
+        let (_, _, _, paper, roller) = self.ether_panel_geom(region);
+        let exposed_height = roller.y - paper.y;
+        let lines = ether.ether_lines(now);
+        let blink = lines.iter().any(|line| line.receiving) && (now * 1000.0) as i64 % 1000 < 500;
+        let texts = lines
+            .iter()
+            .map(|line| {
+                format!(
+                    "{}:{}:{}:{}",
+                    line.year, line.text, line.receiving, line.source
+                )
+            })
+            .collect::<Vec<_>>()
+            .join("|");
+        let key = format!(
+            "{}:{}:{}x{}:{texts}",
+            ether.enabled, blink, paper.w as i32, exposed_height as i32
+        );
+        let old = self.ether_paper_key.take();
+        if old == key {
+            self.ether_paper_key.set(old);
+            return false;
+        }
+        self.ether_paper_key.set(key);
+        // Bake and blit at the same integer origin. A half-pixel origin on
+        // the odd-width widescreen canvas can drop strokes from glyph masks.
+        set_camera(&Camera2D {
+            render_target: Some(self.ether_paper_rt.clone()),
+            zoom: vec2(2.0 / paper.w, -2.0 / exposed_height),
+            target: paper.point().floor() + vec2(paper.w, exposed_height) / 2.0,
+            ..Default::default()
+        });
+        clear_background(rgba(CARD_PAPER));
+        self.draw_tiled_texture(&self.paper_grain, paper);
+        self.draw_ether_paper(ether, now);
+        set_default_camera();
+        true
+    }
+
+    /// The base bake's content, drawn at absolute scene coords under the
+    /// ensure_ether_panel_base camera: receiver panel, lit dial scale,
+    /// S-meter face and roller. The glow tint is
+    /// constant between the key's 1/30 glow steps.
+    fn draw_ether_panel_base(&self, g: f32) {
+        let region = self.ether_monitor_rect();
+        let (panel, dial, meter, paper, roller) = self.ether_panel_geom(region);
         let small = self.font_size - 4;
-        let advance = self.advance(small);
         let panel_metal = rgba([36, 38, 44, 255]);
         let panel_edge = rgba([88, 90, 100, 255]);
-        let panel = Rect::new(
-            self.offset_x + 2.0 * self.char_w,
-            top,
-            30.0 * self.char_w,
-            h,
-        );
         draw_rectangle(panel.x, panel.y, panel.w, panel.h, panel_metal);
         draw_rectangle(panel.x, panel.y, panel.w, 2.0, panel_edge);
         draw_rectangle(panel.x, panel.y, 2.0, panel.h, panel_edge);
@@ -3549,10 +4611,38 @@ impl Renderer {
             draw_circle(corner.x, corner.y, 2.5, panel_edge);
         }
 
-        let dial = Rect::new(panel.x + 14.0, panel.y + 8.0, panel.w - 28.0, h * 0.42);
-        let dial_glass = darken([46, 30, 8, 255], 0.5);
+        // Tuning dial: lit glass and scale.
+        let dial_glass = darken([46, 30, 8, 255], 0.5 * (1.0 - g));
         draw_rectangle(dial.x, dial.y, dial.w, dial.h, dial_glass);
-        let glow = Color::new(165.0 / 255.0, 185.0 / 255.0, 155.0 / 255.0, 0.4);
+        draw_rectangle(
+            dial.x,
+            dial.y,
+            dial.w,
+            dial.h,
+            Color::new(
+                config::colors::MORSE[0] as f32 / 255.0,
+                config::colors::MORSE[1] as f32 / 255.0,
+                config::colors::MORSE[2] as f32 / 255.0,
+                0.18 * g,
+            ),
+        );
+        // glow = Color(HINT, 0.4).lerp(MORSE, g)
+        let lerp_g = |a: f32, b: f32| a + (b - a) * g;
+        let glow = Color::new(
+            lerp_g(
+                config::colors::HINT[0] as f32 / 255.0,
+                config::colors::MORSE[0] as f32 / 255.0,
+            ),
+            lerp_g(
+                config::colors::HINT[1] as f32 / 255.0,
+                config::colors::MORSE[1] as f32 / 255.0,
+            ),
+            lerp_g(
+                config::colors::HINT[2] as f32 / 255.0,
+                config::colors::MORSE[2] as f32 / 255.0,
+            ),
+            lerp_g(0.4, 1.0),
+        );
         let margin = 26.0;
         for k in 0..=40 {
             let x = dial.x + margin + (dial.w - 2.0 * margin) * k as f32 / 40.0;
@@ -3562,7 +4652,7 @@ impl Renderer {
                 dial.y + dial.h - if tall { 9.0 } else { 4.0 },
                 1.0,
                 if tall { 9.0 } else { 4.0 },
-                glow,
+                Color::new(glow.r, glow.g, glow.b, 0.8),
             );
             if tall {
                 let label = if k == 0 {
@@ -3570,18 +4660,15 @@ impl Renderer {
                 } else {
                     format!(".{k:03}")
                 };
-                self.ink_text_centered(x, dial.y + dial.h * 0.38, &label, small, glow);
+                self.ink_text_centered(
+                    x,
+                    dial.y + dial.h * 0.38,
+                    &label,
+                    small,
+                    Color::new(glow.r, glow.g, glow.b, 0.9),
+                );
             }
         }
-        let dial_pos = 0.55;
-        let px = dial.x + margin + (dial.w - 2.0 * margin) * dial_pos;
-        draw_rectangle(
-            px - 1.0,
-            dial.y + 2.0,
-            2.0,
-            dial.h - 4.0,
-            rgba([230, 60, 40, 255]),
-        );
         draw_rectangle_lines(
             dial.x - 1.0,
             dial.y - 1.0,
@@ -3591,12 +4678,7 @@ impl Renderer {
             Color::new(0.0, 0.0, 0.0, 0.7),
         );
 
-        let meter = Rect::new(
-            panel.x + 14.0,
-            dial.y + dial.h + 6.0,
-            120.0,
-            panel.y + panel.h - dial.y - dial.h - 12.0,
-        );
+        // S-meter face with its arc scale.
         draw_rectangle(meter.x, meter.y, meter.w, meter.h, rgba(CARD_PAPER));
         let pivot = vec2(meter.x + meter.w / 2.0, meter.y + meter.h - 3.0);
         let radius = (meter.w * 0.46).min(meter.h - 6.0);
@@ -3615,16 +4697,8 @@ impl Renderer {
             );
         }
         self.ink_text(meter.x + 3.0, meter.y + 7.0, "S", small - 2, INK);
-        let needle_angle = std::f32::consts::PI * 1.15;
-        draw_line(
-            pivot.x,
-            pivot.y,
-            pivot.x + needle_angle.cos() * (radius - 2.0),
-            pivot.y + needle_angle.sin() * (radius - 2.0),
-            1.5,
-            rgba([20, 18, 30, 255]),
-        );
         draw_circle(pivot.x, pivot.y, 2.5, rgba(INK));
+        // RX lamp base circle and label (the lit color is live).
         let lamp = vec2(meter.x + meter.w + 22.0, meter.y + meter.h / 2.0 - 2.0);
         draw_circle(lamp.x, lamp.y, 5.0, rgba([30, 50, 34, 255]));
         self.ink_text(
@@ -3634,30 +4708,12 @@ impl Renderer {
             small,
             alpha(config::colors::HINT, 0.8),
         );
-        let key_label = "[M] ON";
-        self.ink_text(
-            panel.x + panel.w - 10.0 - key_label.len() as f32 * advance,
-            meter.y + meter.h - 6.0,
-            key_label,
-            small,
-            alpha(config::colors::HINT, 0.7),
-        );
 
-        let roller_h = 16.0;
-        let paper = Rect::new(
-            panel.x + panel.w + 18.0,
-            top,
-            self.offset_x + (self.cols - 2) as f32 * self.char_w - panel.x - panel.w - 26.0,
-            h - roller_h + 2.0,
-        );
-        draw_rectangle(paper.x, paper.y, paper.w, paper.h, rgba(CARD_PAPER));
-        self.draw_tiled_texture(&self.paper_grain, paper);
-        let roller = Rect::new(
-            paper.x - 10.0,
-            paper.y + paper.h - 4.0,
-            paper.w + 20.0,
-            roller_h,
-        );
+        // Teleprinter paper and platen roller.
+        if !self.ether_panel_cached {
+            draw_rectangle(paper.x, paper.y, paper.w, paper.h, rgba(CARD_PAPER));
+            self.draw_tiled_texture(&self.paper_grain, paper);
+        }
         draw_rectangle(
             roller.x,
             roller.y,
@@ -3707,14 +4763,225 @@ impl Renderer {
             Color::new(0.0, 0.0, 0.0, 0.7),
         );
         self.ink_text_centered(pcx, pcy, plate, plate_size, rgba([150, 152, 160, 255]));
-        let line_h = paper.h / 3.0;
-        self.ink_text(
-            paper.x + 10.0,
-            paper.y + line_h * 0.55,
-            "RECEIVER OFF",
-            small,
-            alpha(INK, 0.5),
+    }
+
+    /// Port of Main._draw_ether_monitor's live layer: blits the cached
+    /// base, then everything that moves — the passband and station marks
+    /// around the drifting pointer, the S-meter needle, the RX lamp, the
+    /// mute key label and the teleprinter's copied lines.
+    pub fn draw_ether_monitor(&self, ether: &Ether, now: f64) {
+        let region = self.ether_monitor_rect();
+        let (panel, dial, meter, paper, roller) = self.ether_panel_geom(region);
+        let on = ether.enabled;
+        let g = ether.glow as f32; // 0 = cold, 1 = fully lit
+        if !self.ether_panel_cached {
+            // Flat path: draw the base directly (sRGB blending, golden-safe).
+            self.draw_ether_panel_base(g);
+        } else {
+            draw_texture_ex(
+                &self.ether_base_rt.texture,
+                region.x.floor(),
+                region.y.floor(),
+                WHITE,
+                DrawTextureParams {
+                    dest_size: Some(vec2(region.w, region.h)),
+                    flip_y: true,
+                    ..Default::default()
+                },
+            );
+        }
+        let small = self.font_size - 4;
+        let advance = self.advance(small);
+        let margin = 26.0;
+        let scale_w = dial.w - 2.0 * margin;
+        let px = dial.x + margin + scale_w * ether.dial_pos as f32;
+        let morse_col = (
+            config::colors::MORSE[0] as f32 / 255.0,
+            config::colors::MORSE[1] as f32 / 255.0,
+            config::colors::MORSE[2] as f32 / 255.0,
         );
+        if g > 0.0 {
+            // Passband: what the receiver hears, a lighter band at the pointer.
+            draw_rectangle(
+                px - scale_w * PASSBAND as f32 / 2.0,
+                dial.y + 2.0,
+                scale_w * PASSBAND as f32,
+                dial.h - 4.0,
+                Color::new(morse_col.0, morse_col.1, morse_col.2, 0.12 * g),
+            );
+            // Each station on the air: a mark at its pitch, bright while
+            // its key is down.
+            for (place, down) in ether.stations_on_dial(now) {
+                let mx = px + scale_w * PASSBAND as f32 * (place - 0.5);
+                if down {
+                    draw_rectangle(
+                        mx - 2.0,
+                        dial.y + dial.h * 0.55,
+                        4.0,
+                        dial.h * 0.3,
+                        Color::new(1.0, 240.0 / 255.0, 180.0 / 255.0, g),
+                    );
+                    draw_rectangle(
+                        mx - 4.0,
+                        dial.y + dial.h * 0.5,
+                        8.0,
+                        dial.h * 0.4,
+                        Color::new(morse_col.0, morse_col.1, morse_col.2, 0.25),
+                    );
+                } else {
+                    draw_rectangle(
+                        mx - 2.0,
+                        dial.y + dial.h * 0.55,
+                        4.0,
+                        dial.h * 0.3,
+                        Color::new(morse_col.0, morse_col.1, morse_col.2, 0.35 * g),
+                    );
+                }
+            }
+        }
+        // The pointer, in front of the passband and marks.
+        draw_rectangle(
+            px - 1.0,
+            dial.y + 2.0,
+            2.0,
+            dial.h - 4.0,
+            rgba([230, 60, 40, 255]),
+        );
+
+        // S-meter needle (fast attack, slow release — the value is sampled
+        // in Ether::update).
+        let pivot = vec2(meter.x + meter.w / 2.0, meter.y + meter.h - 3.0);
+        let radius = (meter.w * 0.46).min(meter.h - 6.0);
+        let needle_t = (ether.s_meter as f32 / 9.0).clamp(0.0, 1.0) * g;
+        let needle_angle = std::f32::consts::PI * (1.15 + 0.7 * needle_t);
+        draw_line(
+            pivot.x,
+            pivot.y,
+            pivot.x + needle_angle.cos() * (radius - 2.0),
+            pivot.y + needle_angle.sin() * (radius - 2.0),
+            1.5,
+            rgba([20, 18, 30, 255]),
+        );
+        // RX lamp, lit while the teleprinter is copying something.
+        let lines = ether.ether_lines(now);
+        let receiving = lines.iter().any(|line| line.receiving);
+        let lamp = vec2(meter.x + meter.w + 22.0, meter.y + meter.h / 2.0 - 2.0);
+        let accent = config::colors::ACCENT;
+        let lamp_lit = if receiving { g } else { 0.0 };
+        if receiving {
+            let base = [30.0f32, 50.0, 34.0];
+            draw_circle(
+                lamp.x,
+                lamp.y,
+                5.0,
+                Color::new(
+                    base[0] / 255.0 + (accent[0] as f32 / 255.0 - base[0] / 255.0) * lamp_lit,
+                    base[1] / 255.0 + (accent[1] as f32 / 255.0 - base[1] / 255.0) * lamp_lit,
+                    base[2] / 255.0 + (accent[2] as f32 / 255.0 - base[2] / 255.0) * lamp_lit,
+                    1.0,
+                ),
+            );
+            draw_circle(
+                lamp.x,
+                lamp.y,
+                9.0,
+                Color::new(
+                    accent[0] as f32 / 255.0,
+                    accent[1] as f32 / 255.0,
+                    accent[2] as f32 / 255.0,
+                    0.25 * lamp_lit,
+                ),
+            );
+        }
+        let key_label = if on { "[M] MUTE" } else { "[M] ON" };
+        self.ink_text(
+            panel.x + panel.w - 10.0 - key_label.len() as f32 * advance,
+            meter.y + meter.h - 6.0,
+            key_label,
+            small,
+            alpha(config::colors::HINT, 0.7),
+        );
+
+        // The copied traffic, line by line (Main._ether_lines): blit the
+        // baked paper, or draw it directly on the flat golden path.
+        if !self.ether_panel_cached {
+            self.draw_ether_paper(ether, now);
+        } else {
+            draw_texture_ex(
+                &self.ether_paper_rt.texture,
+                paper.x.floor(),
+                paper.y.floor(),
+                WHITE,
+                DrawTextureParams {
+                    dest_size: Some(vec2(paper.w, roller.y - paper.y)),
+                    flip_y: true,
+                    ..Default::default()
+                },
+            );
+        }
+    }
+
+    /// The teleprinter paper's content: RECEIVER OFF when the ether is
+    /// muted, else the copied lines with the years, the receiving line's
+    /// blinking cursor and the finished lines' sources. Drawn at absolute
+    /// scene coords (directly on the flat path, under the bake camera
+    /// otherwise).
+    fn draw_ether_paper(&self, ether: &Ether, now: f64) {
+        let region = self.ether_monitor_rect();
+        let (_, _, _, paper, _) = self.ether_panel_geom(region);
+        let small = self.font_size - 4;
+        let advance = self.advance(small);
+        let line_h = paper.h / TAPE_LINES as f32;
+        let pl = paper.x + 10.0;
+        if !ether.enabled {
+            self.ink_text(
+                pl,
+                paper.y + line_h * 0.55,
+                "RECEIVER OFF",
+                small,
+                alpha(INK, 0.5),
+            );
+            return;
+        }
+        let max_chars = ((paper.x + paper.w - pl - 6.0 * advance) / advance) as i32 - 1;
+        let blink = (now * 1000.0) as i64 % 1000 < 500;
+        let lines = ether.ether_lines(now);
+        for (i, line) in lines.iter().enumerate() {
+            let y = paper.y + 2.0 + (line_h - 2.0) * (i as f32 + 0.45);
+            if y > paper.y + paper.h - 4.0 {
+                continue;
+            }
+            self.ink_text(pl, y, line.year, small, INK_RED);
+            // The paper fits the tail of a long message.
+            let text: String = line
+                .text
+                .chars()
+                .rev()
+                .take(max_chars.max(0) as usize)
+                .collect::<String>()
+                .chars()
+                .rev()
+                .collect();
+            let tx = pl + 6.0 * advance;
+            let color = if line.receiving { INK } else { alpha(INK, 0.6) };
+            let end = self.ink_text(tx, y, &text, small, color);
+            if line.receiving {
+                if blink {
+                    draw_rectangle(
+                        end + 1.0,
+                        y - small as f32 * 0.45,
+                        advance * 0.8,
+                        small as f32 * 0.9,
+                        rgba(INK),
+                    );
+                }
+            } else {
+                let src = format!(" - {}", line.source);
+                if text.chars().count() + src.chars().count() <= max_chars.max(0) as usize {
+                    self.ink_text(end, y, &src, small, alpha(INK, 0.35));
+                }
+            }
+        }
     }
 
     fn ink_text_centered(
@@ -3738,16 +5005,35 @@ impl Renderer {
         }
     }
 
+    /// The status-bar clock: composite-only, so the cached bar never goes
+    /// stale on a minute rollover. Same cell layout as draw_status_bar.
+    pub fn glow_generation(&self) -> u64 {
+        self.glow_generation.get()
+    }
+
+    pub fn status_clock_text(&self) -> String {
+        local_time()
+    }
+
+    pub fn draw_status_clock(&self) {
+        let time_str = self.status_clock_text();
+        let col = self.cols - 2 - time_str.len() as i32;
+        self.draw_text_at(col, self.rows - 2, &time_str, config::colors::STATUS_TEXT);
+    }
+
     fn draw_glyph_centered_color(&self, center: Vec2, ch: char, size: u16, color: Color) {
-        let text = ch.to_string();
-        let dims = measure_text(&text, Some(&self.font), size, 1.0);
-        let (line_height, ascent) = self.line_metrics(size);
-        let x = (center.x - dims.width / 2.0).round();
-        let y = (center.y - line_height / 2.0 + ascent).round();
+        if ch == ' ' {
+            return;
+        }
+        if let Some((pos, sa)) = self.glyph_pos(center, ch, size) {
+            sa.draw(ch, pos, color);
+            return;
+        }
+        let pos = self.legacy_glyph_pos(center, ch, size);
         draw_text_ex(
-            &text,
-            x,
-            y,
+            ch.to_string(),
+            pos.x,
+            pos.y,
             TextParams {
                 font: Some(&self.font),
                 font_size: size,
@@ -3853,6 +5139,9 @@ impl Renderer {
     }
 
     fn draw_quad_gradient(&self, points: [Vec2; 4], colors: [Color; 4]) {
+        // Godot triangulates the quad along tr->bl (Geometry2D ear
+        // clipping picks the other diagonal); matching the split keeps
+        // the interpolated field pixel-equal.
         let vertices = points
             .iter()
             .zip(colors.iter())
@@ -3860,12 +5149,12 @@ impl Renderer {
             .collect();
         draw_mesh(&Mesh {
             vertices,
-            indices: vec![0, 1, 2, 0, 2, 3],
+            indices: vec![1, 2, 3, 1, 3, 0],
             texture: None,
         });
     }
 
-    fn draw_row(&self, row: i32, text: &str, color: Rgba) {
+    pub fn draw_row(&self, row: i32, text: &str, color: Rgba) {
         for (i, ch) in text.chars().enumerate() {
             self.draw_char_at(i as i32, row, ch, color);
         }
@@ -3925,22 +5214,35 @@ impl Renderer {
         self.draw_glyph_centered(vec2(-100.0, -100.0), ch, size, [255, 255, 255, 255]);
     }
 
-    /// Where draw_text_ex puts a glyph centered on center (x, baseline y).
-    fn glyph_draw_pos(&self, center: Vec2, ch: char, size: u16) -> Vec2 {
-        let dims = measure_text(ch.to_string(), Some(&self.font), size, 1.0);
-        let (line_height, ascent) = self.line_metrics(size);
-        vec2(
-            (center.x - dims.width / 2.0).round(),
-            (center.y - line_height / 2.0 + ascent).round(),
-        )
+    /// Where the reference puts a glyph drawn centered on center (ink top
+    /// x): Godot's exact placement math with the atlas metrics —
+    /// measure_text (fontdue) advances differ and would shift the layout.
+    fn glyph_pos(&self, center: Vec2, ch: char, size: u16) -> Option<(Vec2, &SizeAtlas)> {
+        let sa = self.atlas.get(size)?;
+        let adv = sa.advance(ch)?;
+        let pos = vec2(
+            (center.x - adv / 2.0).round(),
+            (center.y - sa.height / 2.0 + sa.ascent).round(),
+        );
+        Some((pos, sa))
     }
 
     fn draw_glyph_centered(&self, center: Vec2, ch: char, size: u16, color: Rgba) {
-        let pos = self.glyph_draw_pos(center, ch, size);
+        // A space has no ink, but the fallback font queues a quad on a
+        // different texture and splits the atlas batch at every word.
+        if ch == ' ' {
+            return;
+        }
+        if let Some((pos, sa)) = self.glyph_pos(center, ch, size) {
+            sa.draw(ch, pos, rgba(color));
+            return;
+        }
+        // Off-atlas character: rasterize with the engine font so the text
+        // still shows; screen parity for it is not guaranteed.
         draw_text_ex(
             ch.to_string(),
-            pos.x,
-            pos.y,
+            self.legacy_glyph_pos(center, ch, size).x,
+            self.legacy_glyph_pos(center, ch, size).y,
             TextParams {
                 font: Some(&self.font),
                 font_size: size,
@@ -3948,6 +5250,16 @@ impl Renderer {
                 ..Default::default()
             },
         );
+    }
+
+    /// Pre-atlas placement (fontdue): kept only for off-atlas fallback.
+    fn legacy_glyph_pos(&self, center: Vec2, ch: char, size: u16) -> Vec2 {
+        let dims = measure_text(ch.to_string(), Some(&self.font), size, 1.0);
+        let (line_height, ascent) = self.line_metrics(size);
+        vec2(
+            (center.x - dims.width / 2.0).round(),
+            (center.y - line_height / 2.0 + ascent).round(),
+        )
     }
 
     fn ink_text(&self, x: f32, y: f32, text: &str, size: u16, color: Rgba) -> f32 {
@@ -4140,10 +5452,6 @@ fn darken(color: Rgba, amount: f32) -> Color {
 
 fn hex_value(ch: char) -> usize {
     ch.to_digit(16).unwrap_or(0) as usize
-}
-
-fn now_unix() -> f64 {
-    OffsetDateTime::now_utc().unix_timestamp_nanos() as f64 / 1_000_000_000.0
 }
 
 fn local_time() -> String {

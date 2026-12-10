@@ -111,7 +111,7 @@ def xwd_to_png(data, path):
     if len(data) < 100:
         raise Fail(f"xwd frame too short ({len(data)}B)")
     (header_size, version, fmt, _depth, width, height, _xoff, byte_order,
-     _bunit, _bbitorder, _bpad, bpp, bpl, _vclass,
+     _bunit, _bbitorder, _bpad, bpp, bpl, vclass,
      rmask, gmask, bmask, _bits_rgb, _cmap, ncolors,
      _ww, _wh, _wx, _wy, _wb) = struct.unpack(">25I", data[:100])
     if version != 7:
@@ -125,13 +125,23 @@ def xwd_to_png(data, path):
         step = 4
         idx = (2, 1, 0) if byte_order == 0 else (1, 2, 3)  # BGRX / XRGB
     elif bpp == 24:
-        step = 3
-        idx = (2, 1, 0) if byte_order == 0 else (0, 1, 2)  # BGR / RGB
+        # The Pi's xwd reports depth 24 but stores 32-bit cells
+        # (bpl = width*4, trailing X byte); the cell width decides.
+        if bpl >= width * 4 and bpl % width == 0 and bpl // width == 4:
+            step = 4
+            idx = (2, 1, 0) if byte_order == 0 else (0, 1, 2)  # BGRX / RGBX
+        else:
+            step = 3
+            idx = (2, 1, 0) if byte_order == 0 else (0, 1, 2)  # BGR / RGB
     else:
         raise Fail(f"unsupported xwd bits-per-pixel {bpp}")
     if bpl < width * step:
         raise Fail(f"xwd bytes-per-line {bpl} < width*step {width * step}")
-    offset = header_size + ncolors * 12
+    # TrueColor (vclass 4/5) ZPixmap dumps carry pixel data right after
+    # the header even when ncolors claims otherwise: the Pi's xwd reports
+    # ncolors=256 with the 256-entry colormap TRAILING the pixels (verified
+    # by decoding both layouts — only header_size gives a sane picture).
+    offset = header_size if vclass in (4, 5) else header_size + ncolors * 12
     if width <= 0 or height <= 0 or len(data) < offset + bpl * height:
         raise Fail("truncated xwd pixel data")
     rows = []
@@ -169,21 +179,27 @@ def selftest():
     pixels = [[(0x12, 0x34, 0x56), (0xFF, 0x00, 0x80), (0x01, 0x02, 0x03)],
               [(0xFA, 0xFB, 0xFC), (0x00, 0xFF, 0x00), (0xAB, 0xCD, 0xEF)]]
 
-    def make_xwd(bpp, byte_order, ncolors=0):
+    def make_xwd(bpp, byte_order, ncolors=0, pad32=False, vclass=4,
+                 cmap_after=False):
         height, width = len(pixels), len(pixels[0])
-        step = bpp // 8
+        step = 4 if pad32 else bpp // 8
         bpl = width * step
         header = struct.pack(
             ">25I", 100, 7, 2, 24, width, height, 0, byte_order,
-            32, 0, 32, bpp, bpl, 4, 0xFF0000, 0xFF00, 0xFF, 8,
+            32, 0, 32, bpp, bpl, vclass, 0xFF0000, 0xFF00, 0xFF, 8,
             ncolors, ncolors, width, height, 0, 0, 0)
-        body = bytearray(b"\xAA" * (ncolors * 12))  # dummy colormap
+        cmap = b"\xAA" * (ncolors * 12)  # dummy colormap
+        pix = bytearray()
         for row in pixels:
             for r, g, b in row:
                 value = (r << 16) | (g << 8) | b
-                body += value.to_bytes(
+                if pad32 and byte_order == 1:
+                    value <<= 8  # 32-bit cell on big-endian: RGBX
+                pix += value.to_bytes(
                     step, "little" if byte_order == 0 else "big")
-        return header + bytes(body)
+        if cmap_after:
+            return header + bytes(pix) + cmap  # the Pi's xwd layout
+        return header + cmap + bytes(pix)
 
     def read_back(path):
         data = path.read_bytes()
@@ -207,12 +223,31 @@ def selftest():
 
     tmp = Path(tempfile.mkdtemp(prefix="crt-selftest-"))
     try:
-        for bpp in (24, 32):
+        cases = [(24, {}), (32, {})]
+        # Depth-24 pixmap stored in 32-bit cells, as the Pi's xwd dumps it.
+        cases.append((24, {"pad32": True}))
+        # Colormap BEFORE pixels is only valid for PseudoColor (vclass 3);
+        # TrueColor (vclass 4/5) dumps start pixels at header_size even
+        # when ncolors > 0 (the Pi's xwd: ncolors=256, colormap trailing).
+        cases.append((24, {"pad32": True, "ncolors": 2, "vclass": 3}))
+        cases.append((24, {"pad32": True, "ncolors": 256,
+                           "cmap_after": True}))
+        for bpp, extra in cases:
             for byte_order, order in ((0, "LSBFirst"), (1, "MSBFirst")):
-                for ncolors in (0, 2):
-                    name = f"{bpp}bpp-{order}-cmap{ncolors}"
+                # TrueColor ignores ncolors (pixels start at header_size),
+                # so the cmap-skip path is exercised by the PseudoColor case.
+                for ncolors in ((0,) if "ncolors" not in extra
+                                else (extra["ncolors"],)):
+                    kw = dict(extra)
+                    kw.pop("ncolors", None)
+                    suffix = "-pad32" if kw.get("pad32") else ""
+                    if kw.get("cmap_after"):
+                        suffix += "-cmapafter"
+                    if kw.get("vclass") == 3:
+                        suffix += "-pseudo"
+                    name = f"{bpp}bpp{suffix}-{order}-cmap{ncolors}"
                     out = tmp / f"{name}.png"
-                    xwd_to_png(make_xwd(bpp, byte_order, ncolors), out)
+                    xwd_to_png(make_xwd(bpp, byte_order, ncolors, **kw), out)
                     for y, row in enumerate(read_back(out)):
                         for x in range(len(row) // 3):
                             got = tuple(row[x * 3:x * 3 + 3])

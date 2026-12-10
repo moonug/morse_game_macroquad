@@ -45,7 +45,7 @@ impl GameController {
     pub const FREE_QUEUE: usize = 4;
     pub const PRACTICE_MODES: [&'static str; 3] = ["koch", "free", "ear"];
     pub const EAR_MISSES_TO_SHOW: i64 = 2;
-    pub const EAR_WPM: f64 = 15.0;
+    pub const PRACTICE_WPM: f64 = 15.0;
 
     pub fn new(seed: u64) -> Self {
         Self {
@@ -524,7 +524,7 @@ impl GameController {
         if state.practice_mode == "ear" && !state.practice_letter.is_empty() {
             effects.push(Effect::PlayCw {
                 text: state.practice_letter.clone(),
-                wpm: Self::EAR_WPM,
+                wpm: Self::PRACTICE_WPM,
                 delay,
             });
         }
@@ -573,7 +573,7 @@ impl GameController {
         state.practice_letter_color = "white".to_string();
         effects.push(Effect::PlayCw {
             text: letter,
-            wpm: 15.0,
+            wpm: Self::PRACTICE_WPM,
             delay: if after_tape { 0.9 } else { 0.0 },
         });
         effects

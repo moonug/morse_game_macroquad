@@ -10,7 +10,12 @@ serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 time = { version = "0.3", features = ["formatting", "local-offset", "macros", "std"] }
 
+[target.'cfg(target_os = "linux")'.dependencies]
+libc = "0.2"
+
 [patch.crates-io]
+# Keep consecutive batches on the same framebuffer on the Pi (see vendor/macroquad/PATCHES.md).
+macroquad = { path = "vendor/macroquad" }
 # Local copy with panic-on-underrun replaced by recover (Pi 1B ALSA).
 quad-snd = { path = "vendor/quad-snd" }
 

@@ -17,7 +17,7 @@ import sys
 import time
 
 PI = "moonug@$MORSE_PI_HOST"
-GAME = "/tmp/morse-pi1"
+GAME = "/home/moonug/morse-pi1/morse-pi1"
 LOG = "/tmp/morse-playing-sanity.log"
 
 # Runs on the Pi; one morse code per line on stdin, "ok" per line back.
@@ -38,16 +38,9 @@ for line in sys.stdin:
 """
 
 # Rust Duration debug units: ns below 1us, then us/ms/s.
-PLAY_RE = re.compile("playing dynamic took ([0-9.]+)(µs|ms|ns|s)")
-
-
-def to_ms(value, unit):
-    v = float(value)
-    if unit == "s":
-        return v * 1000.0
-    if unit == "ns":
-        return v / 1_000_000.0
-    return v / 1000.0 if unit == "µs" else v
+# The visible-frame metric is the tick gap on Playing: the incremental
+# composite bypassed the per-layer CPU lines by design.
+PLAY_RE = re.compile("trace: tick t=[\d.]+ gap=([\d.]+) state=Playing")
 
 
 def ssh(cmd, timeout=40, check=True):
@@ -82,7 +75,8 @@ def main():
         raise SystemExit("morse-xorg not active on the Pi")
     ssh(f"pkill -f '^{GAME}' 2>/dev/null; rm -f {LOG}; true")
     ssh(f"cat > /tmp/morse-injector.py <<'EOF'{INJECTOR}EOF")
-    ssh(f"setsid nohup env DISPLAY=:0 MORSE_TRACE=1 {GAME} "
+    ssh("sudo systemctl stop morse-game.service")
+    ssh(f"setsid nohup env DISPLAY=:0 MORSE_TRACE=2 {GAME} "
         f"</dev/null >{LOG} 2>&1 & sleep 0.5; echo started")
     try:
         wait_log("audio init done", 90, "audio init")
@@ -103,16 +97,20 @@ def main():
         print("Playing reached; idling 15s", flush=True)
         time.sleep(15)
     finally:
-        # Never leave the game running on the Pi after a failed run.
+        # Never leave the game running on the Pi after a failed run, and
+        # always hand UDP 5005 back to the kiosk unit.
         ssh(f"pkill -f '^{GAME}' 2>/dev/null; sleep 1; true", check=False)
+        ssh("sudo systemctl start morse-game.service", check=False)
     log = ssh(f"cat {LOG}", check=False).stdout
-    samples = [to_ms(m.group(1), m.group(2)) for m in PLAY_RE.finditer(log)]
+    samples = [float(m.group(1)) * 1000.0 for m in PLAY_RE.finditer(log)]
     if len(samples) < 20:
-        raise SystemExit(f"too few playing dynamic samples: {len(samples)}")
+        raise SystemExit(f"too few Playing frame samples: {len(samples)}")
     samples.sort()
     med = statistics.median(samples)
     p95 = samples[min(int(len(samples) * 0.95), len(samples) - 1)]
-    print(f"playing dynamic: n={len(samples)} median={med:.1f}ms p95={p95:.1f}ms")
+    stalls = sum(v > 100.0 for v in samples)
+    print(f"Playing frame gap: n={len(samples)} median={med:.1f}ms "
+          f"p95={p95:.1f}ms max={samples[-1]:.1f}ms >100ms:{stalls}")
 
 
 if __name__ == "__main__":

@@ -132,22 +132,24 @@ unsafe fn audio_thread(mut mixer: crate::mixer::Mixer) {
         // ask mixer to fill the buffer
         mixer.fill_audio_buffer(&mut buffer, frames_to_deliver as usize);
 
-        // send filled buffer back to alsa
-        let frames_writen = sys::snd_pcm_writei(
-            pcm_handle,
-            buffer.as_ptr() as *const _,
-            frames_to_deliver as _,
-        );
-        // morse-pi1: recover on any write error, not only -EPIPE.
-        if frames_writen < 0 {
-            sys::snd_pcm_recover(pcm_handle, frames_writen as _, 0);
-            continue;
-        }
-
-        if frames_writen > 0 && frames_writen != frames_to_deliver as _ {
-            println!("Underrun occured: frames_writen != frames_to_deliver, attempting recover");
-
-            sys::snd_pcm_recover(pcm_handle, frames_writen as _, 0);
+        // A short write has already consumed its prefix; only a negative
+        // result is an ALSA error. Keep sending the remaining stereo frames.
+        let mut sent = 0;
+        while sent < frames_to_deliver {
+            let samples = &buffer[sent as usize * consts::CHANNELS as usize..];
+            let written = sys::snd_pcm_writei(
+                pcm_handle,
+                samples.as_ptr().cast(),
+                (frames_to_deliver - sent) as _,
+            );
+            if written < 0 {
+                sys::snd_pcm_recover(pcm_handle, written as _, 0);
+                break;
+            }
+            if written == 0 {
+                break;
+            }
+            sent += written as i64;
         }
     }
 }

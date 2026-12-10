@@ -5,7 +5,7 @@ ref="$1"
 actual="$2"
 diff_out="$3"
 fuzz="${4:-2%}"
-if [[ "$fuzz" != "2%" ]]; then
+if [[ "$fuzz" != "2%" && "$fuzz" != "--exact" ]]; then
   echo "custom fuzz '$fuzz' unsupported: thresholds are calibrated for AE(2%) only" >&2
   exit 2
 fi
@@ -24,6 +24,9 @@ done
 if [[ "$width" != "$actual_width" || "$height" != "$actual_height" ]]; then
   echo "size mismatch: $ref ${width}x${height}, $actual ${actual_width}x${actual_height}" >&2
   exit 2
+fi
+if [[ "$fuzz" == "--exact" ]]; then
+  exec magick compare -metric AE -fuzz 0% "$ref" "$actual" "$diff_out"
 fi
 
 name=$(basename "$ref")
@@ -62,6 +65,20 @@ if [[ "$name" == ready-* || "$name" == practice-* || "$name" == playing-* || "$n
   tape_top=288
   if [[ "$name" == playing-* ]]; then tape_top=312; fi
   mask_args+=(-draw "rectangle $((offset_x + 24)),$((tape_top - 16)) $((offset_x + 24 + (cols - 4) * 12)),$((tape_top + 88))")
+fi
+if [[ "$name" == shift_end-* ]]; then
+  # The QSL-card progress bar fills with real elapsed time
+  # (draw_shift_end: fill = t / SHIFT_END_SECONDS), so the lit cells vary
+  # between captures; the rest of the row stays gated. Row 18, cells from
+  # col c0+26 to c0+48 (draw_segment_bar), c0 = (cols - 52) / 2.
+  rows=$((height / 24))
+  if (( rows < 25 )); then rows=25; fi
+  offset_y=$(((height - rows * 24) / 2))
+  c0=$(( (cols - 52) / 2 ))
+  bar_x0=$((offset_x + (c0 + 26) * 12))
+  bar_x1=$((offset_x + (c0 + 48) * 12))
+  bar_y0=$((offset_y + 18 * 24 + 3))
+  mask_args+=(-draw "rectangle ${bar_x0},${bar_y0} ${bar_x1},$((bar_y0 + 20))")
 fi
 
 tmp_ref="${TMPDIR:-/tmp}/golden-ref-masked.png"

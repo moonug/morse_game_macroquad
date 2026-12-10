@@ -93,8 +93,11 @@ class Pi:
     def __init__(self, host, user):
         self.target = f"{user}@{host}"
 
-    def ssh(self, cmd, check=True, timeout=30):
-        argv = ["ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=10",
+    def ssh(self, cmd, check=True, timeout=90):
+        # The Pi 1B's sshd can take tens of seconds to answer while the
+        # kiosk game and Xorg keep the single core busy, and the ethernet
+        # link drops ~10% of packets under that load.
+        argv = ["ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=60",
                 self.target, cmd]
         if check:
             return run(argv, timeout, f"ssh {cmd!r}")
@@ -199,11 +202,22 @@ def main():
     try:
         # Prior kiosk state, captured before anything can fail, so the
         # finally restores exactly what it found.
-        kiosk_was_active = pi.ssh(
-            "systemctl is-active --quiet morse-game.service",
-            check=False).returncode == 0
-        # Preflight: fail fast with a clear error, never a hang.
-        if pi.ssh("true", check=False).returncode != 0:
+        # A kiosk whose boot probes still run reports 'activating', not
+        # 'active' — counting it as down both races UDP 5005 and leaves the
+        # killed kiosk un-restarted. Treat activating as running.
+        state = pi.ssh("systemctl show -p ActiveState --value "
+                       "morse-game.service",
+                       check=False).stdout.strip()
+        kiosk_was_active = state in ("active", "activating")
+        # Preflight: fail fast with a clear error, never a hang. Retried:
+        # a busy Pi 1B routinely refuses the first connection attempts.
+        reachable = False
+        for _ in range(5):
+            if pi.ssh("true", check=False).returncode == 0:
+                reachable = True
+                break
+            time.sleep(10)
+        if not reachable:
             raise Fail(f"cannot reach {args.user}@{args.host} over ssh "
                        "(BatchMode; check the host is up)")
         if pi.ssh("pgrep -f key_bridge.py", check=False).returncode != 0:
@@ -225,8 +239,12 @@ def main():
                       check=False).returncode == 0:
                 raise Fail("morse-game.service still active after stop — "
                            "kiosk instance would race UDP 5005")
+        # exec so the process cmdline is the bare GAME path: the anchored
+        # pkill ^GAME in cleanup must match THIS game. (With an `env`-led
+        # cmdline the pkill missed it, the game leaked past the run holding
+        # UDP 5005, and the kiosk restarted with a dead bridge.)
         pi.ssh(f"pkill -f '^{GAME}' 2>/dev/null; rm -f {GAME_LOG}; true")
-        pi.ssh(f"setsid nohup env DISPLAY=:0 MORSE_TRACE=1 {GAME} "
+        pi.ssh(f"setsid nohup bash -c 'DISPLAY=:0 MORSE_TRACE=1 exec {GAME}' "
                f"</dev/null >{GAME_LOG} 2>&1 & sleep 0.5; echo started")
 
         log = TraceLog(pi)
@@ -265,17 +283,23 @@ def main():
                      "BT command dispatch")
         log.wait_for(r"trace: practice free:", 60, "free mode")
         keyer.key(PROSIGN["BT"], "BT")
+        # 120s: the ssh log tail stalls seconds per lost packet on the
+        # loaded Pi link; the game event itself lands ~1s after the key.
         match, line = log.wait_for(r"trace: practice ear:(\S):false:0:0:\w+",
-                                   30, "ear mode")
+                                   120, "ear mode")
         if match.group(1) != "?":
             raise Fail(f"unrevealed ear letter leaked in trace: {line}")
 
         # Keying a letter in ear reveals per the reference and counts
-        # (a correct answer reveals at once; two misses reveal).
+        # (a correct answer reveals at once; two misses reveal). The waits
+        # must be short: the game idles back to the menu after 90 s
+        # without input (IDLE_RETURN_SECONDS), so answers have to land
+        # well inside that window.
         for attempt in range(3):
             keyer.key(MORSE["A"], "ear answer")
             try:
-                log.wait_for(r"trace: practice ear:\S:true:", 30, "ear reveal")
+                log.wait_for(r"trace: practice ear:\S:true:", 20,
+                             "ear reveal")
                 break
             except Fail:
                 if attempt == 2:

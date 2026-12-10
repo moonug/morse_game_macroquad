@@ -7,7 +7,7 @@ Current state: the Pi 1B vertical slice starts on ARMv6, renders the menu and
 SOS practice, accepts the existing UDP key bridge, and plays audio. The new
 Macroquad renderer is being checked against Godot reference PNGs; all nine
 screens are captured in 1024x768 and 1280x720 with dynamic clock/date/LED areas
-masked.
+masked for regression checks. Passing those checks does not imply parity.
 
 ## Deferred hardware
 
@@ -25,6 +25,19 @@ cargo clippy --all-targets -- -D warnings
 
 ## Golden screenshots
 
+For pixel parity, capture the same viewport, state, time and animation phase
+in both engines, without cropping or resizing either frame. The exact
+comparator ignores `golden/thresholds.tsv`, applies no masks, and fails
+if any pixel differs (AE must be zero):
+
+```sh
+tools/compare_golden.sh ref.png actual.png diff.png --exact
+```
+
+Use `--state telegram` in the Godot harness and `--screen telegram` in
+Macroquad to capture the same telegram strip. A seeded screenshot is not
+a substitute for the interactive fullscreen check on the Pi.
+
 ```sh
 # states: main difficulty nickname ready playing practice high_scores game_over shift_end
 s=main; size=1024x768; w=1024; h=768
@@ -41,6 +54,25 @@ cargo run -- --no-bridge --frames 3 --screenshot "golden/actual/$s-$size.png" \
 # masked diff (clock/date/status LEDs)
 tools/compare_golden.sh "golden/reference/$s-$size.png" "golden/actual/$s-$size.png" "golden/diff/$s-$size.png"
 ```
+
+Menu morse line pair (`main-morse`): the flat main-menu capture with the
+MORSE INPUT line seeded to decoded "SK" + pending marks ".-" (the line
+is empty in a plain `main` capture). The reference harness takes
+`--menu-morse "SK|.-"`; the port takes the same value as
+`--seed-menu-morse` (screenshot/golden modes only):
+
+```sh
+size=1024x768
+HOME="${TMPDIR%/}/opencode/morse-golden-home" godot --path ../morse_game_godot_github \
+  --script "$PWD/tools/capture_reference.gd" -- --state main --size "$size" \
+  --menu-morse 'SK|.-' --out "$PWD/golden/reference/main-morse-$size.png"
+cargo run -- --no-bridge --frames 3 --screenshot "golden/actual/main-morse-$size.png" \
+  --width 1024 --height 768 --screen main --seed-menu-morse 'SK|.-'
+tools/compare_golden.sh "golden/reference/main-morse-$size.png" \
+  "golden/actual/main-morse-$size.png" "golden/diff/main-morse-$size.png"
+```
+
+(run the same three commands with size=1280x720 for the second pair.)
 
 CRT (tube) pairs — same flow with the tube on. The files are named
 `<screen>-crt-<size>.png`, so the compare parses screen=`<screen>-crt` (its
@@ -65,11 +97,8 @@ tools/compare_golden.sh "golden/reference/$s-crt-$size.png" "golden/actual/$s-cr
 CRT rows are RMSE-gated only: AE(2%) saturates on scanline imagery (the
 scanline micro-phase between Godot's overlay and the port's tube shifts most
 pixels beyond the fuzz, so AE carries no signal) and its threshold column is
-the `-` sentinel. The RMSE thresholds are much looser than the flat ones by
-design: the tube path renders the scene into an RGBA8 render target
-(byte-space blending, what the Pi actually shows), which sits ~5-8% darker on
-paper than Godot's sRGB-blended SubViewport. The rows gate regressions
-against that accepted baseline, not pixel parity.
+the `-` sentinel. These thresholds preserve a historical regression
+baseline. They do not measure pixel parity.
 
 CRT golden baseline (masked RMSE, lower is better; AE(2%) not gated):
 
@@ -90,6 +119,7 @@ Golden baseline (masked RMSE / AE(2%) pixels, lower is better):
 | screen      | 1024x768 RMSE | 1024x768 AE(2%) | 1280x720 RMSE | 1280x720 AE(2%) |
 |-------------|---------------|-----------------|---------------|-----------------|
 | main        | 1588          | 21339           | 1479          | 21299           |
+| main-morse  | 1479          | 20996           | 1365          | 20910           |
 | difficulty  | 1696          | 24266           | 1594          | 24443           |
 | nickname    | 1553          | 17754           | 1353          | 17686           |
 | ready       | 2526          | 25240           | 2294          | 23786           |
