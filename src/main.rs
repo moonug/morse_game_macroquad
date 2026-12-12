@@ -234,6 +234,9 @@ fn parse_args() -> Args {
 
 fn window_conf() -> Conf {
     let args = parse_args();
+    let fullscreen = args.interactive && std::env::var_os("MORSE_WINDOWED").is_none();
+    // Pi 1B FKMS rejects asynchronous flips, logging an error on every swap.
+    let vsync = fullscreen && cfg!(all(target_os = "linux", target_arch = "arm"));
     Conf {
         miniquad_conf: miniquad::conf::Conf {
             window_title: "Morse BBS".to_string(),
@@ -244,12 +247,10 @@ fn window_conf() -> Conf {
             // args-sized window for dev runs. Screenshot/golden modes
             // pass --screen, so args.interactive is false there and the
             // window keeps the exact golden size.
-            fullscreen: args.interactive && std::env::var_os("MORSE_WINDOWED").is_none(),
+            fullscreen,
             high_dpi: false,
             platform: miniquad::conf::Platform {
-                // The Pi 1B's fkms vblank is flaky: when it stalls, a vsynced
-                // swap blocks ~1s per frame. No vsync; the loop paces itself.
-                swap_interval: Some(0),
+                swap_interval: Some(i32::from(vsync)),
                 ..Default::default()
             },
             ..Default::default()
@@ -2811,6 +2812,7 @@ async fn main() {
     let args = parse_args();
     let mut app = App::new(args).await;
     loop {
+        let frame_start = Instant::now();
         app.resize_if_needed();
         app.stats.record(get_frame_time() as f64);
         app.handle_bridge();
@@ -2892,10 +2894,10 @@ async fn main() {
                 eprintln!("trace: logic took {:?}", logic_started.elapsed());
             }
         }
-        let frame_start = Instant::now();
+        let draw_start = Instant::now();
         app.draw();
         if app.deep_trace {
-            eprintln!("trace: draw took {:?}", frame_start.elapsed());
+            eprintln!("trace: draw took {:?}", draw_start.elapsed());
         }
         app.first_scene_drawn = true;
         app.frames += 1;
@@ -2941,15 +2943,6 @@ async fn main() {
             }
             std::process::exit(0);
         }
-        // Vsync is off (see window_conf): pace to ~60 fps so the loop does
-        // not busy-spin and starve the audio thread on the single-core Pi.
-        // MORSE_NO_PACE=1 (measurement A/B): skip the pacing sleep for the
-        // same frame content - it is inert whenever the frame already
-        // overruns the 16 ms budget.
-        let elapsed = frame_start.elapsed();
-        if !app.no_pace && elapsed < Duration::from_millis(16) {
-            std::thread::sleep(Duration::from_millis(16) - elapsed);
-        }
         if app.deep_trace {
             // Covers macroquad's end_frame: queued-pass submission, the
             // final screen draw, commit_frame and the Linux glFlush +
@@ -2960,6 +2953,12 @@ async fn main() {
             eprintln!("trace: next_frame took {:?}", nf.elapsed());
         } else {
             next_frame().await;
+        }
+        // Count presentation time too: sleeping before swap can miss a refresh.
+        if !app.no_pace {
+            if let Some(remaining) = Duration::from_millis(16).checked_sub(frame_start.elapsed()) {
+                std::thread::sleep(remaining);
+            }
         }
     }
 }
