@@ -3991,12 +3991,13 @@ impl Renderer {
         let advance = self.advance(small);
         self.draw_paper(rect);
         if selected {
+            // Godot centers the two-pixel outline on the expanded card edge.
             draw_rectangle_lines(
-                rect.x - 3.0,
-                rect.y - 3.0,
-                rect.w + 6.0,
-                rect.h + 6.0,
-                2.0,
+                rect.x - 4.0,
+                rect.y - 4.0,
+                rect.w + 8.0,
+                rect.h + 8.0,
+                4.0,
                 rgba(config::colors::BORDER),
             );
         }
@@ -4648,7 +4649,8 @@ impl Renderer {
             let x = dial.x + margin + (dial.w - 2.0 * margin) * k as f32 / 40.0;
             let tall = k % 10 == 0;
             draw_rectangle(
-                x,
+                // At a half-pixel origin, match Godot's left pixel, not the GPU's tie.
+                (x - 0.5).ceil(),
                 dial.y + dial.h - if tall { 9.0 } else { 4.0 },
                 1.0,
                 if tall { 9.0 } else { 4.0 },
@@ -4670,11 +4672,11 @@ impl Renderer {
             }
         }
         draw_rectangle_lines(
-            dial.x - 1.0,
-            dial.y - 1.0,
-            dial.w + 2.0,
-            dial.h + 2.0,
-            1.0,
+            dial.x - 1.5,
+            dial.y - 1.5,
+            dial.w + 3.0,
+            dial.h + 3.0,
+            2.0,
             Color::new(0.0, 0.0, 0.0, 0.7),
         );
 
@@ -4841,7 +4843,7 @@ impl Renderer {
         }
         // The pointer, in front of the passband and marks.
         draw_rectangle(
-            px - 1.0,
+            (px - 1.5).ceil(),
             dial.y + 2.0,
             2.0,
             dial.h - 4.0,

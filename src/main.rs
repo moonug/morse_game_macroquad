@@ -293,15 +293,10 @@ impl App {
             include_bytes!("../assets/images/donasdoshlo-qr.png"),
             None,
         );
-        for texture in [
-            &paper,
-            &wordmark,
-            &qr,
-            &tape.reel,
-            &tape.roller,
-            &tape.stylus,
-            &tape.lamp,
-        ] {
+        // Godot filters the podcast textures on fractional widescreen origins.
+        wordmark.set_filter(FilterMode::Linear);
+        qr.set_filter(FilterMode::Linear);
+        for texture in [&paper, &tape.reel, &tape.roller, &tape.stylus, &tape.lamp] {
             texture.set_filter(FilterMode::Nearest);
         }
         let bridge = if args.no_bridge {
@@ -890,6 +885,10 @@ impl App {
             return;
         };
         let duration = bridge_duration.unwrap_or_else(|| started.elapsed().as_secs_f64());
+        // Queue key-off before a potentially blocking write to the journal.
+        if let Some(audio) = &self.audio {
+            audio.set_key(false);
+        }
         // Key-precision study: the bridge measures the press itself, so the
         // gap between the DOWN/UP datagram arrivals minus that duration is
         // the timing skew the Python path adds (callback jitter under load).
@@ -902,9 +901,6 @@ impl App {
             }
         }
         self.last_input = at;
-        if let Some(audio) = &self.audio {
-            audio.set_key(false);
-        }
         let now = at;
         // Main._key_signal(false) runs before the release routing.
         if matches!(
@@ -1922,7 +1918,7 @@ impl App {
         let ether_paper_baked = self.first_scene_drawn
             && self.state.current_state == State::MainMenu
             && self.renderer.ensure_ether_paper(&self.ether, now);
-        if (ether_base_baked || ether_paper_baked) && self.trace {
+        if (ether_base_baked || ether_paper_baked) && self.deep_trace {
             eprintln!("trace: ether base baked {ether_base_baked} paper baked {ether_paper_baked}");
         }
         // The egg is animated and opaque: draw it instead of the (cached)
