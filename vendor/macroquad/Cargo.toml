@@ -2,7 +2,7 @@
 [package]
 edition = "2021"
 name = "macroquad"
-version = "0.4.15"
+version = "0.4.16"
 authors = ["not-fl3 <not.fl3@gmail.com>"]
 build = false
 autolib = false
@@ -58,7 +58,7 @@ optional = true
 version = "0.1.8"
 
 [dependencies.miniquad]
-version = "=0.4.10"
+version = "=0.4.11"
 features = ["log-impl"]
 
 [dependencies.quad-rand]

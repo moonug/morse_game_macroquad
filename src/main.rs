@@ -2944,10 +2944,7 @@ async fn main() {
             std::process::exit(0);
         }
         if app.deep_trace {
-            // Covers macroquad's end_frame: queued-pass submission, the
-            // final screen draw, commit_frame and the Linux glFlush +
-            // glFinish, then the event wait. The period (tick gap) minus
-            // the CPU timers above lands here.
+            // Includes submission, buffer swap and event handling, not just GPU time.
             let nf = Instant::now();
             next_frame().await;
             eprintln!("trace: next_frame took {:?}", nf.elapsed());

@@ -1,6 +1,6 @@
 # Local Macroquad patch
 
-Library sources and licenses from the crates.io release of Macroquad 0.4.15.
+Library sources and licenses from the crates.io release of Macroquad 0.4.16.
 Examples and integration tests are omitted from this copy.
 
 On 32-bit ARM Linux, group consecutive draw batches targeting the same
@@ -17,3 +17,5 @@ The default pipeline now blends alpha with source-over, independently of
 RGB. The upstream shared RGB factors square source alpha and make even an
 opaque scene translucent wherever paper grain or faded ink is drawn. The
 next cached blit then darkens those pixels again.
+Before removing this patch, check the cached paper over an opaque background:
+alpha must stay 255 before screenshot export, which itself forces alpha to 255.
