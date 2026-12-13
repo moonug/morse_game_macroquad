@@ -68,6 +68,15 @@ struct App {
     cache_key: String,
     crt: Option<Crt>,
     crt_target: RenderTarget,
+    /// The CRT-shaded picture at screen resolution: full-shaded on
+    /// rebuilds, power animation and glitch frames, rect-shaded
+    /// incrementally otherwise, so steady frames present with a plain
+    /// blit (a full 1080p tube pass costs a whole vsync slot on the Pi).
+    tube_target: Option<RenderTarget>,
+    /// Composited rects of crt_target not yet re-shaded into tube_target.
+    tube_rects: Vec<Rect>,
+    /// tube_target matches the current crt_target picture.
+    tube_valid: bool,
     /// Physical screen size the surfaces were built for. A WM applies
     /// miniquad's EWMH fullscreen hint only after the window exists, so
     /// the window can be resized post-startup; the loop polls and
@@ -365,6 +374,22 @@ impl App {
         } else {
             None
         };
+        // The tube cache holds the CRT-shaded picture so steady frames
+        // present with a plain blit instead of a full-screen tube pass
+        // (the 1080p tube costs a full vsync slot on the Pi 1B). Only the
+        // rects the incremental composite touched get re-shaded. Legacy
+        // paths (egg, screenshot captures, MORSE_CRT_FULL) bypass it via
+        // present_scene and invalidate it.
+        let tube_cache = args.interactive
+            && !args.screenshot_crt
+            && crt.is_some()
+            && std::env::var_os("MORSE_CRT_FULL").is_none()
+            && std::env::var_os("MORSE_NO_TUBE_CACHE").is_none();
+        let tube_target = tube_cache.then(|| {
+            let target = render_target(screen_w as u32, screen_h as u32);
+            target.texture.set_filter(FilterMode::Linear);
+            target
+        });
         if std::env::var_os("MORSE_TRACE").is_some() {
             eprintln!(
                 "trace: startup screen {}x{} logical {}x{} crt {:?}",
@@ -698,6 +723,9 @@ impl App {
             cache_key: String::new(),
             crt,
             crt_target,
+            tube_target,
+            tube_rects: Vec::new(),
+            tube_valid: false,
             screen_w,
             screen_h,
             fullscreen,
@@ -737,6 +765,13 @@ impl App {
         self.cache.texture.set_filter(FilterMode::Nearest);
         self.crt_target = render_target(width, height);
         self.crt_target.texture.set_filter(FilterMode::Linear);
+        if self.tube_target.is_some() {
+            let target = render_target(sw as u32, sh as u32);
+            target.texture.set_filter(FilterMode::Linear);
+            self.tube_target = Some(target);
+        }
+        self.tube_valid = false;
+        self.tube_rects.clear();
         self.egg_cache = self.crt.is_some().then(|| {
             let target = render_target(width, height);
             target.texture.set_filter(FilterMode::Linear);
@@ -1936,6 +1971,9 @@ impl App {
         // The egg is animated and opaque: draw it instead of the (cached)
         // menu while it plays (EasterEgg is a Control over the viewport).
         if self.egg.is_playing() {
+            // Egg frames present through the legacy tube pass; the tube
+            // cache must re-shade from scratch once they end.
+            self.tube_valid = false;
             let started = Instant::now();
             let now = get_time() as f64;
             // Post-jump frames whose picture is fully described by the
@@ -2083,8 +2121,7 @@ impl App {
                 self.tape_prev = tape_active;
                 // Present the existing canvas if the scene did not change.
                 if compose && !self.composite_dirty && !dynamic {
-                    let texture = self.crt_target.texture.clone();
-                    self.present_scene(&texture, crt_on);
+                    self.present_composite(crt_on, false);
                     return;
                 }
                 // Incremental CRT composite: the target keeps the composed
@@ -2320,8 +2357,7 @@ impl App {
                             self.blit_cache_rect(self.renderer.status_clock_rect());
                             self.renderer.draw_status_clock();
                         }
-                        let texture = self.crt_target.texture.clone();
-                        self.present_scene(&texture, crt_on);
+                        self.present_composite(crt_on, false);
                         return;
                     }
                 }
@@ -2440,8 +2476,7 @@ impl App {
                     eprintln!("trace: full composite laid down");
                 }
                 if compose {
-                    let texture = self.crt_target.texture.clone();
-                    self.present_scene(&texture, crt_on);
+                    self.present_composite(crt_on, true);
                 }
                 return;
             }
@@ -2490,6 +2525,101 @@ impl App {
         }
     }
 
+    /// Present the composed pre-CRT picture (crt_target) to the screen.
+    /// With the tube cache active: full-shade on rebuilds, power animation
+    /// and glitch frames, re-shade only the rects composited since the
+    /// last present otherwise, then a plain fullscreen blit. The full
+    /// 1080p tube pass costs a whole vsync slot on the Pi 1B; steady
+    /// frames need none of it. `full` marks frames whose composite
+    /// rewrote crt_target without rect tracking (screen change, cache
+    /// rebuild, unhandled screens).
+    fn present_composite(&mut self, crt_on: bool, full: bool) {
+        let Some(tube) = self.tube_target.clone() else {
+            let texture = self.crt_target.texture.clone();
+            self.present_scene(&texture, crt_on);
+            return;
+        };
+        if !crt_on {
+            // Tube unused; the rect list must not grow across frames.
+            self.tube_rects.clear();
+            let texture = self.crt_target.texture.clone();
+            self.present_scene(&texture, false);
+            return;
+        }
+        let now = get_time() as f64;
+        let error_time = self.state.error_time;
+        let steady = self
+            .crt
+            .as_ref()
+            .map(|c| c.steady(now, error_time))
+            .unwrap_or(false);
+        let full_shade = full || !steady || !self.tube_valid;
+        if self.deep_trace {
+            eprintln!(
+                "trace: tube shade full={full_shade} rects={} steady={steady}",
+                self.tube_rects.len()
+            );
+        }
+        // Shade into the tube target (screen pixels, 1:1 camera).
+        set_camera(&Camera2D {
+            render_target: Some(tube.clone()),
+            zoom: vec2(2.0 / self.screen_w, -2.0 / self.screen_h),
+            target: vec2(self.screen_w / 2.0, self.screen_h / 2.0),
+            ..Default::default()
+        });
+        if full_shade {
+            clear_background(BLACK);
+            if let Some(crt) = self.crt.as_mut() {
+                let texture = self.crt_target.texture.clone();
+                crt.draw(&texture, now, error_time);
+            }
+            self.tube_rects.clear();
+            self.tube_valid = true;
+        } else if !self.tube_rects.is_empty() {
+            let rects = std::mem::take(&mut self.tube_rects);
+            // The tube shader displaces samples by the curvature (max
+            // ~2.2% of the extent); inflate the quad so every output
+            // pixel that could sample the changed region is re-shaded.
+            let m = 0.035;
+            let sx = self.screen_w / self.renderer.width;
+            let sy = self.screen_h / self.renderer.height;
+            if let Some(crt) = self.crt.as_mut() {
+                let texture = self.crt_target.texture.clone();
+                for rect in rects {
+                    let x = (rect.x * sx - m * self.screen_w).max(0.0);
+                    let y = (rect.y * sy - m * self.screen_h).max(0.0);
+                    let w = (rect.w * sx + 2.0 * m * self.screen_w).min(self.screen_w - x);
+                    let h = (rect.h * sy + 2.0 * m * self.screen_h).min(self.screen_h - y);
+                    let dest = Rect::new(x, y, w, h);
+                    // Source rect in crt_target pixels: same normalized
+                    // full-screen coordinates as the dest quad, flipped
+                    // for the render target's bottom-up storage (see
+                    // blit_cache_rect).
+                    let src = Rect::new(
+                        x / sx,
+                        self.renderer.height - (y / sy) - h / sy,
+                        w / sx,
+                        h / sy,
+                    );
+                    crt.draw_rect(&texture, dest, src, now, error_time);
+                }
+            }
+        }
+        // Present the shaded picture with a plain blit.
+        set_default_camera();
+        draw_texture_ex(
+            &tube.texture,
+            0.0,
+            0.0,
+            WHITE,
+            DrawTextureParams {
+                dest_size: Some(vec2(self.screen_w, self.screen_h)),
+                flip_y: true,
+                ..Default::default()
+            },
+        );
+    }
+
     fn present_scene(&mut self, texture: &Texture2D, crt_on: bool) {
         let started = Instant::now();
         set_default_camera();
@@ -2519,8 +2649,9 @@ impl App {
         }
     }
 
-    /// Restore one rect of the static cache into the CRT target.
-    fn blit_cache_rect(&self, rect: Rect) {
+    /// Restore one rect of the static cache into the CRT target. The rect
+    /// is recorded for the incremental tube shade (present_composite).
+    fn blit_cache_rect(&mut self, rect: Rect) {
         // The cache can contain translucent pixels. The full path blends
         // them over black, not over the previous frame's paper or ink.
         draw_rectangle(rect.x, rect.y, rect.w, rect.h, BLACK);
@@ -2541,6 +2672,9 @@ impl App {
                 ..Default::default()
             },
         );
+        if self.tube_target.is_some() {
+            self.tube_rects.push(rect);
+        }
     }
 
     /// A keyed region needs its restore+redraw exactly when its content
