@@ -1936,6 +1936,11 @@ impl App {
         // The egg is animated and opaque: draw it instead of the (cached)
         // menu while it plays (EasterEgg is a Control over the viewport).
         if self.egg.is_playing() {
+            // The egg paints the whole viewport into the CRT target, so
+            // when it ends the incremental composite must not trust the
+            // regions it did not restore: force one full composite on the
+            // first post-egg frame (covers auto-stop and both skips).
+            self.composite_dirty = true;
             let started = Instant::now();
             let now = get_time() as f64;
             // Post-jump frames whose picture is fully described by the
