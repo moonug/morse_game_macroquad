@@ -363,56 +363,183 @@ pub struct Audio {
     paper_in: Sound,
     key_click: Sound,
     carriage: Sound,
-    koch_start: [Sound; GameController::KOCH_START],
+    /// Single-character CW at PRACTICE_WPM (all 36 Koch/Ear characters),
+    /// keyed by ASCII byte so Radio School and Ear never hit runtime
+    /// load_sound_from_bytes on the Pi.
+    practice_cw: std::collections::HashMap<u8, Sound>,
+    /// Shift-end "QRT SK" sign-off at 22 WPM, pre-rendered at init.
+    qrt_sk: Sound,
     /// The license-class sample words (easy/hard/telegram), pre-rendered:
     /// loading a CW sound on the transition frame stalls the Pi for
     /// seconds (the audio thread is starved by the startup redraws).
     samples: Vec<Sound>,
 }
 
-/// Number of sounds AudioInit loads, one per step() call (the last
-/// STATION_PHRASE_COUNT are the ether's pre-rendered station phrases).
-const KOCH_LOAD_START: usize = 14;
-const SAMPLE_LOAD_START: usize = KOCH_LOAD_START + GameController::KOCH_START;
-const CORE_LOAD_COUNT: usize = SAMPLE_LOAD_START + 3;
-const LOAD_COUNT: usize = CORE_LOAD_COUNT + STATION_PHRASE_COUNT;
-const _: () = assert!(LOAD_NAMES.len() == LOAD_COUNT);
-const LOAD_NAMES: [&str; LOAD_COUNT] = [
-    "sidetone",
-    "hiss",
-    "tape_in",
-    "tape_tear",
-    "qsl",
-    "bell",
-    "crt_on",
-    "crt_off",
-    "egg_music",
-    "stamp",
-    "pen",
-    "paper_in",
-    "key_click",
-    "carriage",
-    "koch_k",
-    "koch_m",
-    "cw_mail",
-    "cw_server",
-    "cw_cqd",
-    "stn0",
-    "stn1",
-    "stn2",
-    "stn3",
-    "stn4",
-    "stn5",
+/// Every fixed sound AudioInit loads before station phrases.
+/// Each variant owns both its trace label and its destination slot in
+/// AudioBuilder, so adding or reordering a sound cannot mis-map fields.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum CoreSlot {
+    Sidetone,
+    Hiss,
+    TapeIn,
+    TapeTear,
+    Qsl,
+    Bell,
+    CrtOn,
+    CrtOff,
+    EggMusic,
+    Stamp,
+    Pen,
+    PaperIn,
+    KeyClick,
+    Carriage,
+    QrtSk,
+    Sample(&'static str),
+    Practice(u8),
+}
+
+impl CoreSlot {
+    fn label(self) -> &'static str {
+        match self {
+            Self::Sidetone => "sidetone",
+            Self::Hiss => "hiss",
+            Self::TapeIn => "tape_in",
+            Self::TapeTear => "tape_tear",
+            Self::Qsl => "qsl",
+            Self::Bell => "bell",
+            Self::CrtOn => "crt_on",
+            Self::CrtOff => "crt_off",
+            Self::EggMusic => "egg_music",
+            Self::Stamp => "stamp",
+            Self::Pen => "pen",
+            Self::PaperIn => "paper_in",
+            Self::KeyClick => "key_click",
+            Self::Carriage => "carriage",
+            Self::QrtSk => "cw_qrt_sk",
+            Self::Sample("MAIL") => "cw_mail",
+            Self::Sample("SERVER") => "cw_server",
+            Self::Sample("CQD") => "cw_cqd",
+            Self::Sample(_) => "cw_sample",
+            Self::Practice(_) => "cw_practice",
+        }
+    }
+}
+
+const CORE_SLOTS: [CoreSlot; 18] = [
+    CoreSlot::Sidetone,
+    CoreSlot::Hiss,
+    CoreSlot::TapeIn,
+    CoreSlot::TapeTear,
+    CoreSlot::Qsl,
+    CoreSlot::Bell,
+    CoreSlot::CrtOn,
+    CoreSlot::CrtOff,
+    CoreSlot::EggMusic,
+    CoreSlot::Stamp,
+    CoreSlot::Pen,
+    CoreSlot::PaperIn,
+    CoreSlot::KeyClick,
+    CoreSlot::Carriage,
+    CoreSlot::QrtSk,
+    CoreSlot::Sample("MAIL"),
+    CoreSlot::Sample("SERVER"),
+    CoreSlot::Sample("CQD"),
 ];
+
+const STATION_NAMES: [&str; STATION_PHRASE_COUNT] =
+    ["stn0", "stn1", "stn2", "stn3", "stn4", "stn5"];
+
+#[derive(Default)]
+struct AudioBuilder {
+    sidetone: Option<Sound>,
+    hiss: Option<Sound>,
+    tape_in: Option<Sound>,
+    tape_tear: Option<Sound>,
+    qsl: Option<Sound>,
+    bell: Option<Sound>,
+    crt_on: Option<Sound>,
+    crt_off: Option<Sound>,
+    egg_music: Option<Sound>,
+    stamp: Option<Sound>,
+    pen: Option<Sound>,
+    paper_in: Option<Sound>,
+    key_click: Option<Sound>,
+    carriage: Option<Sound>,
+    qrt_sk: Option<Sound>,
+    practice_cw: std::collections::HashMap<u8, Sound>,
+    samples: Vec<Sound>,
+}
+
+impl AudioBuilder {
+    fn store(&mut self, slot: CoreSlot, sound: Sound) {
+        match slot {
+            CoreSlot::Sidetone => self.sidetone = Some(sound),
+            CoreSlot::Hiss => self.hiss = Some(sound),
+            CoreSlot::TapeIn => self.tape_in = Some(sound),
+            CoreSlot::TapeTear => self.tape_tear = Some(sound),
+            CoreSlot::Qsl => self.qsl = Some(sound),
+            CoreSlot::Bell => self.bell = Some(sound),
+            CoreSlot::CrtOn => self.crt_on = Some(sound),
+            CoreSlot::CrtOff => self.crt_off = Some(sound),
+            CoreSlot::EggMusic => self.egg_music = Some(sound),
+            CoreSlot::Stamp => self.stamp = Some(sound),
+            CoreSlot::Pen => self.pen = Some(sound),
+            CoreSlot::PaperIn => self.paper_in = Some(sound),
+            CoreSlot::KeyClick => self.key_click = Some(sound),
+            CoreSlot::Carriage => self.carriage = Some(sound),
+            CoreSlot::QrtSk => self.qrt_sk = Some(sound),
+            CoreSlot::Sample(_) => self.samples.push(sound),
+            CoreSlot::Practice(ch) => {
+                self.practice_cw.insert(ch, sound);
+            }
+        }
+    }
+
+    fn build(self) -> Option<Audio> {
+        let audio = Audio {
+            sidetone: self.sidetone?,
+            hiss: self.hiss?,
+            cw: None,
+            pending_cw: Vec::new(),
+            tape_in: self.tape_in?,
+            tape_tear: self.tape_tear?,
+            qsl: self.qsl?,
+            bell: self.bell?,
+            crt_on: self.crt_on?,
+            crt_off: self.crt_off?,
+            egg_music: self.egg_music?,
+            stamp: self.stamp?,
+            pen: self.pen?,
+            paper_in: self.paper_in?,
+            key_click: self.key_click?,
+            carriage: self.carriage?,
+            practice_cw: self.practice_cw,
+            qrt_sk: self.qrt_sk?,
+            samples: self.samples,
+        };
+        Some(audio)
+    }
+}
+
+fn core_load_plan() -> Vec<CoreSlot> {
+    let mut plan = Vec::with_capacity(CORE_SLOTS.len() + GameController::KOCH_ORDER.len());
+    plan.extend_from_slice(&CORE_SLOTS);
+    for &ch in GameController::KOCH_ORDER.as_bytes() {
+        plan.push(CoreSlot::Practice(ch));
+    }
+    plan
+}
 
 /// Incremental audio initializer: exactly one sound load per step() call,
 /// so the boot loop keeps cycling (bridge input, traces, draws) between
 /// loads instead of freezing in one multi-second frame on the Pi 1B.
 /// Every sound is still loaded before Audio is handed out — nothing goes
-/// lazy after init. Load order matches the old one-shot Audio::new.
+/// lazy after init.
 pub struct AudioInit {
-    loaded: Vec<Sound>,
-    /// Steps taken so far (drives the step() match).
+    plan: Vec<CoreSlot>,
+    builder: AudioBuilder,
+    /// Steps taken so far (indexes plan, then station_picks).
     steps: usize,
     /// The station pool's picks: (HISTORIC_TRAFFIC index, wpm, freq),
     /// chosen once at construction like Radio._transmit's random picks.
@@ -422,6 +549,7 @@ pub struct AudioInit {
 }
 
 /// Result of one AudioInit::step.
+#[allow(clippy::large_enum_variant)]
 pub enum AudioStep {
     /// Sound at index with this name finished loading; call step() again
     /// (the call after the last load returns Done).
@@ -456,7 +584,8 @@ impl AudioInit {
             .map(|&index| (index, 14.0 + rng.f64() * 8.0, ether::station_freq(&mut rng)))
             .collect();
         Self {
-            loaded: Vec::new(),
+            plan: core_load_plan(),
+            builder: AudioBuilder::default(),
             steps: 0,
             station_picks,
             station_phrases: Vec::new(),
@@ -472,17 +601,20 @@ impl AudioInit {
     /// Load exactly one sound; call once per frame until Done.
     pub async fn step(&mut self) -> AudioStep {
         let i = self.steps;
-        if i >= LOAD_COUNT {
+        let core_count = self.plan.len();
+        let total_count = core_count + self.station_picks.len();
+        if i >= total_count {
             let phrases = std::mem::take(&mut self.station_phrases);
-            return AudioStep::Done(Some(self.finish()), phrases);
+            return AudioStep::Done(self.finish(), phrases);
         }
         self.steps += 1;
-        if i >= CORE_LOAD_COUNT {
+        if i >= core_count {
             // The ether's station pool: one pre-rendered HISTORIC_TRAFFIC
             // phrase per step (Radio renders on transmit; the port cannot,
             // see the AudioInit lesson). Keying/marks come from the same
             // timing as the WAV so the dial and the paper track the audio.
-            let (index, wpm, freq) = self.station_picks[i - CORE_LOAD_COUNT];
+            let stn_i = i - core_count;
+            let (index, wpm, freq) = self.station_picks[stn_i];
             let (year, source, text) = ether::HISTORIC_TRAFFIC[index];
             let keying = cw_keying(text, wpm);
             let marks = cw_marks(text, wpm);
@@ -501,81 +633,72 @@ impl AudioInit {
                 keying,
                 marks,
             });
-            return AudioStep::Loaded(i, LOAD_NAMES[i]);
+            return AudioStep::Loaded(i, STATION_NAMES[stn_i]);
         }
-        let result = match i {
-            0 => load_sound_from_bytes(&sine_loop_wav(SIDETONE_HZ)).await,
-            1 => load_sound_from_bytes(&noise_loop_wav(3.0)).await,
-            2 => load_sound_from_bytes(include_bytes!("../assets/sounds/tape_in.wav")).await,
-            3 => load_sound_from_bytes(include_bytes!("../assets/sounds/tape_tear.wav")).await,
-            4 => load_sound_from_bytes(include_bytes!("../assets/sounds/qsl_out.wav")).await,
-            5 => load_sound_from_bytes(include_bytes!("../assets/sounds/bell.wav")).await,
-            6 => load_sound_from_bytes(&crt_on_wav()).await,
-            7 => load_sound_from_bytes(&crt_off_wav()).await,
-            8 => load_sound_from_bytes(include_bytes!("../assets/sounds/egg_fanfare.wav")).await,
-            9 => load_sound_from_bytes(&stamp_wav()).await,
+        let slot = self.plan[i];
+        let result = match slot {
+            CoreSlot::Sidetone => load_sound_from_bytes(&sine_loop_wav(SIDETONE_HZ)).await,
+            CoreSlot::Hiss => load_sound_from_bytes(&noise_loop_wav(3.0)).await,
+            CoreSlot::TapeIn => {
+                load_sound_from_bytes(include_bytes!("../assets/sounds/tape_in.wav")).await
+            }
+            CoreSlot::TapeTear => {
+                load_sound_from_bytes(include_bytes!("../assets/sounds/tape_tear.wav")).await
+            }
+            CoreSlot::Qsl => {
+                load_sound_from_bytes(include_bytes!("../assets/sounds/qsl_out.wav")).await
+            }
+            CoreSlot::Bell => {
+                load_sound_from_bytes(include_bytes!("../assets/sounds/bell.wav")).await
+            }
+            CoreSlot::CrtOn => load_sound_from_bytes(&crt_on_wav()).await,
+            CoreSlot::CrtOff => load_sound_from_bytes(&crt_off_wav()).await,
+            CoreSlot::EggMusic => {
+                load_sound_from_bytes(include_bytes!("../assets/sounds/egg_fanfare.wav")).await
+            }
+            CoreSlot::Stamp => load_sound_from_bytes(&stamp_wav()).await,
             // The signature is the same every time, so the scratch is
             // rendered once at startup (Radio renders it on first use).
-            10 => {
+            CoreSlot::Pen => {
                 load_sound_from_bytes(&pen_sign_wav(
                     &crate::signature::sign_speeds(&crate::signature::examiner_signature()),
                     crate::signature::SIGN_SECONDS,
                 ))
                 .await
             }
-            11 => load_sound_from_bytes(include_bytes!("../assets/sounds/paper_in.wav")).await,
-            12 => load_sound_from_bytes(include_bytes!("../assets/sounds/key.wav")).await,
-            13 => {
+            CoreSlot::PaperIn => {
+                load_sound_from_bytes(include_bytes!("../assets/sounds/paper_in.wav")).await
+            }
+            CoreSlot::KeyClick => {
+                load_sound_from_bytes(include_bytes!("../assets/sounds/key.wav")).await
+            }
+            CoreSlot::Carriage => {
                 load_sound_from_bytes(include_bytes!("../assets/sounds/carriage_return.wav")).await
             }
-            // The first Koch lesson reuses these letters on entry and
-            // after every answer. Rendering and decoding costs a Pi frame.
-            KOCH_LOAD_START..SAMPLE_LOAD_START => {
-                let index = i - KOCH_LOAD_START;
-                let letter = &GameController::KOCH_ORDER[index..index + 1];
+            CoreSlot::QrtSk => {
+                load_sound_from_bytes(&render_cw_wav("QRT SK", 22.0, INCOMING_HZ)).await
+            }
+            CoreSlot::Sample(word) => {
+                load_sound_from_bytes(&render_cw_wav(word, 12.0, INCOMING_HZ)).await
+            }
+            CoreSlot::Practice(ch) => {
+                let buf = [ch];
+                let letter = std::str::from_utf8(&buf).unwrap_or("");
                 let bytes = render_cw_wav(letter, GameController::PRACTICE_WPM, INCOMING_HZ);
                 load_sound_from_bytes(&bytes).await
             }
-            SAMPLE_LOAD_START..CORE_LOAD_COUNT => {
-                let word = ["MAIL", "SERVER", "CQD"][i - SAMPLE_LOAD_START];
-                load_sound_from_bytes(&render_cw_wav(word, 12.0, INCOMING_HZ)).await
-            }
-            _ => unreachable!("index outside core audio loads"),
         };
         let Ok(sound) = result else {
             return AudioStep::Done(None, Vec::new());
         };
-        self.loaded.push(sound);
+        self.builder.store(slot, sound);
         // Even the last load reports Loaded so every load is traceable;
         // the next step() call hits the catch-all arm and returns Done.
-        AudioStep::Loaded(i, LOAD_NAMES[i])
+        AudioStep::Loaded(i, slot.label())
     }
 
-    // shortcut: sounds map to Audio fields by load position — keep this
-    // order in sync with the step() match arms above.
-    fn finish(&mut self) -> Audio {
-        debug_assert_eq!(self.loaded.len(), CORE_LOAD_COUNT);
-        let mut it = std::mem::take(&mut self.loaded).into_iter();
-        let audio = Audio {
-            sidetone: it.next().unwrap(),
-            hiss: it.next().unwrap(),
-            cw: None,
-            pending_cw: Vec::new(),
-            tape_in: it.next().unwrap(),
-            tape_tear: it.next().unwrap(),
-            qsl: it.next().unwrap(),
-            bell: it.next().unwrap(),
-            crt_on: it.next().unwrap(),
-            crt_off: it.next().unwrap(),
-            egg_music: it.next().unwrap(),
-            stamp: it.next().unwrap(),
-            pen: it.next().unwrap(),
-            paper_in: it.next().unwrap(),
-            key_click: it.next().unwrap(),
-            carriage: it.next().unwrap(),
-            koch_start: std::array::from_fn(|_| it.next().unwrap()),
-            samples: it.collect(),
-        };
+    fn finish(&mut self) -> Option<Audio> {
+        let audio = std::mem::take(&mut self.builder).build()?;
         play_sound(
             &audio.sidetone,
             PlaySoundParams {
@@ -590,7 +713,7 @@ impl AudioInit {
                 volume: db(-20.0),
             },
         );
-        audio
+        Some(audio)
     }
 }
 
@@ -758,17 +881,19 @@ impl Audio {
                     },
                 ),
                 Effect::PlayCw { text, wpm, delay } => {
-                    let starters = &GameController::KOCH_ORDER[..GameController::KOCH_START];
-                    let cached = if *wpm == GameController::PRACTICE_WPM && text.len() == 1 {
-                        starters.find(text.as_str())
+                    let sound = if *wpm == GameController::PRACTICE_WPM && text.len() == 1 {
+                        self.practice_cw.get(&text.as_bytes()[0]).cloned()
+                    } else if *wpm == 22.0 && text == "QRT SK" {
+                        Some(self.qrt_sk.clone())
                     } else {
                         None
                     };
-                    let sound = if let Some(index) = cached {
-                        Some(self.koch_start[index].clone())
-                    } else {
-                        let bytes = render_cw_wav(text, *wpm, INCOMING_HZ);
-                        load_sound_from_bytes(&bytes).await.ok()
+                    let sound = match sound {
+                        Some(s) => Some(s),
+                        None => {
+                            let bytes = render_cw_wav(text, *wpm, INCOMING_HZ);
+                            load_sound_from_bytes(&bytes).await.ok()
+                        }
                     };
                     if let Some(sound) = sound {
                         if *delay > 0.0 {
@@ -837,5 +962,22 @@ mod tests {
         assert_eq!(bytes.len(), 44 + data_len);
         // The dit burst is not silence.
         assert!(bytes[44..44 + 2205 * 2].iter().any(|b| *b != 0));
+    }
+
+    #[test]
+    fn core_load_plan_covers_all_slots_and_practice_letters() {
+        let plan = core_load_plan();
+        assert_eq!(plan.len(), CORE_SLOTS.len() + GameController::KOCH_ORDER.len());
+        let mut practice_count = 0;
+        let mut qrt_count = 0;
+        for slot in &plan {
+            match slot {
+                CoreSlot::Practice(_) => practice_count += 1,
+                CoreSlot::QrtSk => qrt_count += 1,
+                _ => {}
+            }
+        }
+        assert_eq!(practice_count, GameController::KOCH_ORDER.len());
+        assert_eq!(qrt_count, 1);
     }
 }

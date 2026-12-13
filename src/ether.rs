@@ -288,11 +288,9 @@ impl Ether {
     /// Port of Radio._transmit: pick a phrase from the pre-rendered pool
     /// (never the same twice), random level, play it, log the reception.
     fn transmit(&mut self, i: usize, now: f64, ducked: bool, egg_active: bool, trace: bool) {
-        let pick = loop {
-            let k = self.rng.index(self.phrases.len());
-            if k as i32 != self.last_phrase {
-                break k;
-            }
+        let Some(pick) = pick_phrase_index(self.phrases.len(), self.last_phrase, &mut self.rng)
+        else {
+            return;
         };
         self.last_phrase = pick as i32;
         let phrase = &self.phrases[pick];
@@ -487,4 +485,32 @@ pub fn station_freq(rng: &mut Rng) -> f64 {
         freq += 240.0;
     }
     freq
+}
+
+fn pick_phrase_index(len: usize, last: i32, rng: &mut Rng) -> Option<usize> {
+    match len {
+        0 => None,
+        1 => Some(0),
+        _ => loop {
+            let k = rng.index(len);
+            if k as i32 != last {
+                return Some(k);
+            }
+        },
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn pick_phrase_index_handles_empty_singleton_and_repeat_avoidance() {
+        let mut rng = Rng::new(7);
+        assert_eq!(pick_phrase_index(0, -1, &mut rng), None);
+        assert_eq!(pick_phrase_index(1, 0, &mut rng), Some(0));
+        for _ in 0..32 {
+            assert_eq!(pick_phrase_index(2, 0, &mut rng), Some(1));
+        }
+    }
 }

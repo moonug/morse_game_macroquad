@@ -104,7 +104,7 @@ impl HighScores {
             return Ok(());
         }
         let text = serde_json::to_string_pretty(&self.scores).map_err(std::io::Error::other)?;
-        std::fs::write(&self.save_path, text)
+        write_atomic(&self.save_path, text.as_bytes())
     }
 
     pub fn archive_of(&self, nickname: &str) -> Vec<String> {
@@ -123,7 +123,7 @@ impl HighScores {
         list.push(telegram_id.to_string());
         if !self.archive_path.as_os_str().is_empty() {
             if let Ok(text) = serde_json::to_string_pretty(&self.archive) {
-                let _ = std::fs::write(&self.archive_path, text);
+                let _ = write_atomic(&self.archive_path, text.as_bytes());
             }
         }
         true
@@ -247,22 +247,27 @@ pub fn better(a: &ScoreEntry, b: &ScoreEntry) -> std::cmp::Ordering {
         .then_with(|| a.time_taken.total_cmp(&b.time_taken))
 }
 
+/// Write to a sibling temp file, fsync, and rename into place so a power
+/// cut on the Pi cannot leave a truncated or half-written JSON file.
+fn write_atomic(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    use std::io::Write;
+    let mut tmp_name = path
+        .file_name()
+        .ok_or_else(|| std::io::Error::new(std::io::ErrorKind::InvalidInput, "missing file name"))?
+        .to_os_string();
+    tmp_name.push(".tmp");
+    let tmp = path.with_file_name(tmp_name);
+    let mut file = std::fs::File::create(&tmp)?;
+    file.write_all(bytes)?;
+    file.sync_all()?;
+    drop(file);
+    std::fs::rename(&tmp, path)
+}
+
 fn timestamp() -> String {
     let now = OffsetDateTime::now_local().unwrap_or_else(|_| OffsetDateTime::now_utc());
     let format = time::macros::format_description!("[year]-[month]-[day]T[hour]:[minute]:[second]");
     now.format(format).unwrap_or_default()
-}
-
-pub fn default_save_paths() -> (PathBuf, PathBuf) {
-    let base = std::env::var_os("XDG_DATA_HOME")
-        .map(PathBuf::from)
-        .or_else(|| std::env::var_os("HOME").map(|home| PathBuf::from(home).join(".local/share")))
-        .unwrap_or_else(|| Path::new(".").to_path_buf())
-        .join("morse-fork.WPseLL");
-    (
-        base.join("high_scores.json"),
-        base.join("telegram_archive.json"),
-    )
 }
 
 #[cfg(test)]
@@ -310,5 +315,21 @@ mod tests {
         b.difficulty = "telegram".to_string();
         b.telegrams = 2;
         assert_eq!(better(&b, &a), std::cmp::Ordering::Less);
+    }
+
+    #[test]
+    fn write_atomic_overwrites_without_leaving_temp_file() {
+        let dir = std::env::temp_dir().join(format!("morse-atomic-{}", std::process::id()));
+        let path = dir.join("scores.json");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        assert!(write_atomic(&path, b"first").is_ok());
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "first");
+        assert!(write_atomic(&path, b"second").is_ok());
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "second");
+        assert!(!path.with_extension("json.tmp").exists());
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

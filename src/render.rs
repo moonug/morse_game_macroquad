@@ -308,7 +308,7 @@ pub struct Renderer {
     /// ballpark on the Pi 1B.
     ether_base_rt: RenderTarget,
     /// Invalidator for ether_base_rt: screen size + glow step.
-    ether_base_key: std::cell::Cell<String>,
+    ether_base_key: std::cell::Cell<Option<(i32, i32, i32)>>,
     /// The teleprinter paper and ink (year + copied lines + cursor),
     /// baked by ensure_ether_paper when the printing changes — the lines
     /// are per-glyph draws, too many to redraw at the keying-driven
@@ -448,7 +448,7 @@ impl Renderer {
                 .ok()
             },
             ether_base_rt: render_target(2, 2),
-            ether_base_key: std::cell::Cell::new(String::new()),
+            ether_base_key: std::cell::Cell::new(None),
             ether_paper_rt: render_target(2, 2),
             ether_paper_key: std::cell::Cell::new(String::new()),
             ether_panel_cached: false,
@@ -475,7 +475,7 @@ impl Renderer {
         let region = self.ether_monitor_rect();
         self.ether_base_rt = render_target(region.w.max(1.0) as u32, region.h.max(1.0) as u32);
         self.ether_base_rt.texture.set_filter(FilterMode::Nearest);
-        self.ether_base_key.set(String::new());
+        self.ether_base_key.set(None);
         let (_, _, _, paper, roller) = self.ether_panel_geom(region);
         self.ether_paper_rt = render_target(
             paper.w.max(1.0) as u32,
@@ -4508,15 +4508,12 @@ impl Renderer {
             return false;
         }
         let region = self.ether_monitor_rect();
-        let key = format!(
-            "{}x{}:{}",
+        let key = Some((
             region.w as i32,
             region.h as i32,
-            (glow * 30.0).round() as i32
-        );
-        let old = self.ether_base_key.take();
-        if old == key {
-            self.ether_base_key.set(old);
+            (glow * 30.0).round() as i32,
+        ));
+        if self.ether_base_key.get() == key {
             return false;
         }
         self.ether_base_key.set(key);

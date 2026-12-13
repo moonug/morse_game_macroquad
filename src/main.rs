@@ -139,6 +139,14 @@ struct App {
     /// MORSE_CRT_FULL=1: force the full composite every frame (A/B and
     /// fallback for the incremental CRT path below).
     crt_full: bool,
+    /// MORSE_NO_CRT=1 (cached at startup; ignored by --screenshot-crt).
+    no_crt_env: bool,
+    /// MORSE_NO_CACHE=1 (cached at startup).
+    no_cache_env: bool,
+    /// MORSE_EGG_NO_CACHE=1 (cached at startup).
+    egg_no_cache_env: bool,
+    /// MORSE_DUMP_CACHE=path (cached at startup).
+    dump_cache: Option<String>,
     /// The CRT target holds a composed picture that only changes where
     /// the dynamic layer draws (see the incremental composite in draw()).
     /// True forces the next frame to re-lay the whole picture: state
@@ -651,6 +659,11 @@ impl App {
             // not flood the SD journal; the per-frame lines are opt-in.
             no_pace: std::env::var_os("MORSE_NO_PACE").is_some(),
             crt_full: std::env::var_os("MORSE_CRT_FULL").is_some(),
+            no_crt_env: std::env::var_os("MORSE_NO_CRT").is_some(),
+            no_cache_env: std::env::var_os("MORSE_NO_CACHE").is_some(),
+            egg_no_cache_env: std::env::var_os("MORSE_EGG_NO_CACHE").is_some(),
+            dump_cache: std::env::var_os("MORSE_DUMP_CACHE")
+                .map(|p| p.to_string_lossy().into_owned()),
             composite_dirty: true,
             composite_state: None,
             live_keys: std::collections::HashMap::new(),
@@ -1623,9 +1636,7 @@ impl App {
                 );
             }
         }
-        if std::env::var_os("MORSE_TRACE").is_some()
-            && self.trace_state != Some(self.state.current_state)
-        {
+        if self.trace && self.trace_state != Some(self.state.current_state) {
             eprintln!("trace: state {:?} at {now:.2}", self.state.current_state);
             self.trace_state = Some(self.state.current_state);
         }
@@ -1780,7 +1791,7 @@ impl App {
         // no longer match it, so the next composite must re-lay everything.
         self.composite_dirty = true;
         self.live_keys.clear();
-        let dump = std::env::var_os("MORSE_DUMP_CACHE").map(|p| p.to_string_lossy().into_owned());
+        let dump = self.dump_cache.clone();
         let width = self.renderer.width;
         let height = self.renderer.height;
         set_camera(&Camera2D {
@@ -1887,7 +1898,7 @@ impl App {
         // picture.
         // MORSE_NO_CRT must not flatten a --screenshot-crt capture (warned
         // about at startup).
-        let no_crt_env = std::env::var_os("MORSE_NO_CRT").is_some() && !self.screenshot_crt;
+        let no_crt_env = self.no_crt_env && !self.screenshot_crt;
         let crt_on = (self.interactive || self.screenshot_crt) && self.crt.is_some() && !no_crt_env;
         // Fullscreen still needs to scale the logical canvas with the tube off.
         let compose = crt_on || self.fullscreen;
@@ -1936,7 +1947,7 @@ impl App {
             // Computed once so the frame key and the drawn clock label
             // cannot drift across a minute rollover.
             let departed = morse_pi1::render::egg_departed_label();
-            let frame_key = if crt_on && std::env::var_os("MORSE_EGG_NO_CACHE").is_none() {
+            let frame_key = if crt_on && !self.egg_no_cache_env {
                 self.renderer.egg_frame_key(&self.egg, now, &departed)
             } else {
                 None
@@ -1994,7 +2005,7 @@ impl App {
         // happens in byte space while the screen framebuffer blends in sRGB,
         // so the cached path shifts alpha-blended pixels (~8% on paper) and
         // would pollute the golden comparisons.
-        if self.interactive && std::env::var_os("MORSE_NO_CACHE").is_none() {
+        if self.interactive && !self.no_cache_env {
             if let Some(key) = self.cache_key() {
                 let dirty = key != self.cache_key;
                 if dirty {
@@ -2127,17 +2138,6 @@ impl App {
                                     self.renderer.draw_banner(text, *color);
                                 }
                             }
-                            if self.region_changed("leds", &format!("{tx}|{rx}")) {
-                                if let Some(rect) = self.renderer.status_leds_rect() {
-                                    self.blit_cache_rect(rect);
-                                }
-                                self.renderer.draw_status_leds(tx, rx);
-                            }
-                            let clock = self.renderer.status_clock_text();
-                            if self.region_changed("clock", &clock) {
-                                self.blit_cache_rect(self.renderer.status_clock_rect());
-                                self.renderer.draw_status_clock();
-                            }
                         }
                         State::Playing => {
                             // The fuse and tape move continuously. The panel,
@@ -2189,17 +2189,6 @@ impl App {
                                     self.renderer.draw_banner(text, *color);
                                 }
                             }
-                            if self.region_changed("leds", &format!("{tx}|{rx}")) {
-                                if let Some(rect) = self.renderer.status_leds_rect() {
-                                    self.blit_cache_rect(rect);
-                                }
-                                self.renderer.draw_status_leds(tx, rx);
-                            }
-                            let clock = self.renderer.status_clock_text();
-                            if self.region_changed("clock", &clock) {
-                                self.blit_cache_rect(self.renderer.status_clock_rect());
-                                self.renderer.draw_status_clock();
-                            }
                         }
                         State::Ready => {
                             self.blit_cache_rect(self.renderer.tape_region_rect(12));
@@ -2215,17 +2204,6 @@ impl App {
                             if self.region_changed("rd.check", &check) {
                                 self.blit_cache_rect(self.renderer.ready_keycheck_rect());
                                 self.renderer.draw_ready_dynamic(&self.state);
-                            }
-                            if self.region_changed("leds", &format!("{tx}|{rx}")) {
-                                if let Some(rect) = self.renderer.status_leds_rect() {
-                                    self.blit_cache_rect(rect);
-                                }
-                                self.renderer.draw_status_leds(tx, rx);
-                            }
-                            let clock = self.renderer.status_clock_text();
-                            if self.region_changed("clock", &clock) {
-                                self.blit_cache_rect(self.renderer.status_clock_rect());
-                                self.renderer.draw_status_clock();
                             }
                         }
                         State::MainMenu => {
@@ -2249,17 +2227,6 @@ impl App {
                                 self.blit_cache_rect(self.renderer.menu_selection_rect());
                                 self.renderer.draw_menu_selection(&self.state);
                             }
-                            if self.region_changed("leds", &format!("{tx}|{rx}")) {
-                                if let Some(rect) = self.renderer.status_leds_rect() {
-                                    self.blit_cache_rect(rect);
-                                }
-                                self.renderer.draw_status_leds(tx, rx);
-                            }
-                            let clock = self.renderer.status_clock_text();
-                            if self.region_changed("clock", &clock) {
-                                self.blit_cache_rect(self.renderer.status_clock_rect());
-                                self.renderer.draw_status_clock();
-                            }
                         }
                         State::HighScores => {
                             let morse = format!("{}|{}", self.menu_decoded, self.menu_sequence);
@@ -2280,24 +2247,13 @@ impl App {
                                 sessions.len(),
                                 sessions
                                     .last()
-                                    .map(|entry| entry.date.clone())
-                                    .unwrap_or_default()
+                                    .map(|entry| entry.date.as_str())
+                                    .unwrap_or("")
                             );
                             if self.region_changed("hs.table", &table) {
                                 self.blit_cache_rect(self.renderer.high_scores_table_rect());
                                 self.renderer
                                     .draw_high_scores_dynamic(&self.state, &self.scores);
-                            }
-                            if self.region_changed("leds", &format!("{tx}|{rx}")) {
-                                if let Some(rect) = self.renderer.status_leds_rect() {
-                                    self.blit_cache_rect(rect);
-                                }
-                                self.renderer.draw_status_leds(tx, rx);
-                            }
-                            let clock = self.renderer.status_clock_text();
-                            if self.region_changed("clock", &clock) {
-                                self.blit_cache_rect(self.renderer.status_clock_rect());
-                                self.renderer.draw_status_clock();
                             }
                         }
                         State::NicknameInput => {
@@ -2318,17 +2274,6 @@ impl App {
                             }
                             if self.sign_start >= 0.0 {
                                 self.draw_signing_overlay();
-                            }
-                            if self.region_changed("leds", &format!("{tx}|{rx}")) {
-                                if let Some(rect) = self.renderer.status_leds_rect() {
-                                    self.blit_cache_rect(rect);
-                                }
-                                self.renderer.draw_status_leds(tx, rx);
-                            }
-                            let clock = self.renderer.status_clock_text();
-                            if self.region_changed("clock", &clock) {
-                                self.blit_cache_rect(self.renderer.status_clock_rect());
-                                self.renderer.draw_status_clock();
                             }
                         }
                         State::DifficultySelect => {
@@ -2354,21 +2299,27 @@ impl App {
                                     &self.menu_sequence,
                                 );
                             }
-                            if self.region_changed("leds", &format!("{tx}|{rx}")) {
-                                if let Some(rect) = self.renderer.status_leds_rect() {
-                                    self.blit_cache_rect(rect);
-                                }
-                                self.renderer.draw_status_leds(tx, rx);
-                            }
-                            let clock = self.renderer.status_clock_text();
-                            if self.region_changed("clock", &clock) {
-                                self.blit_cache_rect(self.renderer.status_clock_rect());
-                                self.renderer.draw_status_clock();
-                            }
                         }
                         _ => handled = false,
                     }
                     if handled {
+                        let leds = match (tx, rx) {
+                            (false, false) => "00",
+                            (false, true) => "01",
+                            (true, false) => "10",
+                            (true, true) => "11",
+                        };
+                        if self.region_changed("leds", leds) {
+                            if let Some(rect) = self.renderer.status_leds_rect() {
+                                self.blit_cache_rect(rect);
+                            }
+                            self.renderer.draw_status_leds(tx, rx);
+                        }
+                        let clock = self.renderer.status_clock_text();
+                        if self.region_changed("clock", &clock) {
+                            self.blit_cache_rect(self.renderer.status_clock_rect());
+                            self.renderer.draw_status_clock();
+                        }
                         let texture = self.crt_target.texture.clone();
                         self.present_scene(&texture, crt_on);
                         return;
