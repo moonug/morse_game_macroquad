@@ -247,20 +247,13 @@ impl Crt {
         matches!(self.anim, Some((start, true)) if now - start >= Self::POWER_OFF_SECONDS)
     }
 
-    /// The tube is in its steady state: no power animation, no glitch —
-    /// the output pixel depends only on the source texture, so a rect of
-    /// the picture can be re-shaded without touching the rest.
-    pub fn steady(&self, now: f64, error_time: f64) -> bool {
-        let glitch = if error_time >= 0.0 && now - error_time < GLITCH_FADE {
-            (1.0 - (now - error_time) / GLITCH_FADE) as f32
-        } else {
-            0.0
-        };
-        self.anim.is_none() && glitch == 0.0
-    }
-
-    fn apply_uniforms(&self, now: f64, error_time: f64) -> &Material {
+    /// Draw the scene texture through the tube. A fresh error_time
+    /// (<0.5s old) drives the RGB-split glitch.
+    pub fn draw(&mut self, texture: &Texture2D, now: f64, error_time: f64) {
         let (power_x, power_y, power_glow) = self.power_levels(now);
+        if self.anim.is_some() && !self.finished_off(now) && power_x >= 1.0 && power_glow <= 0.0 {
+            self.anim = None;
+        }
         let glitch = if error_time >= 0.0 && now - error_time < GLITCH_FADE {
             (1.0 - (now - error_time) / GLITCH_FADE) as f32
         } else {
@@ -280,17 +273,6 @@ impl Crt {
         material.set_uniform("power_x", power_x);
         material.set_uniform("power_y", power_y);
         material.set_uniform("power_glow", power_glow);
-        material
-    }
-
-    /// Draw the scene texture through the tube. A fresh error_time
-    /// (<0.5s old) drives the RGB-split glitch.
-    pub fn draw(&mut self, texture: &Texture2D, now: f64, error_time: f64) {
-        let (power_x, _power_y, power_glow) = self.power_levels(now);
-        if self.anim.is_some() && !self.finished_off(now) && power_x >= 1.0 && power_glow <= 0.0 {
-            self.anim = None;
-        }
-        let material = self.apply_uniforms(now, error_time);
         gl_use_material(material);
         draw_texture_ex(
             texture,
@@ -299,36 +281,6 @@ impl Crt {
             WHITE,
             DrawTextureParams {
                 dest_size: Some(vec2(self.width, self.height)),
-                flip_y: true,
-                ..Default::default()
-            },
-        );
-        gl_use_default_material();
-    }
-
-    /// Re-shade one rect of the scene texture through the tube. The quad
-    /// covers `dest` (screen pixels) and samples the matching sub-rect of
-    /// the source, so the fragment formula sees the same full-screen
-    /// normalized uv as a full pass and produces identical pixels; only
-    /// the rasterized area shrinks. Steady state only (see steady()).
-    pub fn draw_rect(
-        &mut self,
-        texture: &Texture2D,
-        dest: Rect,
-        source: Rect,
-        now: f64,
-        error_time: f64,
-    ) {
-        let material = self.apply_uniforms(now, error_time);
-        gl_use_material(material);
-        draw_texture_ex(
-            texture,
-            dest.x,
-            dest.y,
-            WHITE,
-            DrawTextureParams {
-                source: Some(source),
-                dest_size: Some(vec2(dest.w, dest.h)),
                 flip_y: true,
                 ..Default::default()
             },
