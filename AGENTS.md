@@ -41,7 +41,7 @@ Rust/Macroquad port of the Morse BBS game for Raspberry Pi 1B, using a Godot bui
 
 ## Kiosk on the Pi
 
-Boot-time autostart lives in committed systemd units: `pi/morse-bridge.service`, `pi/morse-game.service`, `pi/morse-xorg.service` (+ the DRM-ordering drop-in and `xorg-kiosk.conf`). The startx session (`~/.xinitrc` on the Pi) runs `exec openbox`: miniquad fullscreen is an EWMH hint that only a WM applies, and the game follows post-startup resizes via `App::resize_if_needed`. Install recipe and service management: `docs/armv6-build.md`. Deploy an ARMv6 build with `tools/deploy_pi.sh` (rsync to the persistent path, restarts only the game unit); the old `/tmp/morse-pi1` flow is dev-only.
+Boot-time autostart lives in committed systemd units: `pi/morse-bridge.service`, `pi/morse-game.service`, `pi/morse-xorg.service` (+ the DRM-ordering drop-in and `xorg-kiosk.conf`). The startx session (`~/.xinitrc` on the Pi) pins the **1280x720** kiosk mode (1080p caps the CRT frame at ~20fps — see `docs/armv6-build.md`) and runs `exec openbox`: miniquad fullscreen is an EWMH hint that only a WM applies, and the game follows post-startup resizes via `App::resize_if_needed`. Install recipe and service management: `docs/armv6-build.md`. Deploy an ARMv6 build with `tools/deploy_pi.sh` (rsync to the persistent path, restarts only the game unit); the old `/tmp/morse-pi1` flow is dev-only.
 
 ## Practice E2E on the Pi
 

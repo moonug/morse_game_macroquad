@@ -88,7 +88,12 @@ dependency:
   ```sh
   #!/bin/sh
   xsetroot -solid black
-  xrandr --output HDMI-1 --mode 1920x1080 --rate 60 2>/dev/null || true
+  # 720p is the kiosk resolution: at 1080p the steady CRT tube pass
+  # (1920x1080 write + fetch) eats a full vsync slot with zero headroom
+  # and the game runs at ~20fps; at 720p it holds 37-43fps on the menu
+  # (measured 2026-12-13, target/hdmi-dec12/report.md). The game follows
+  # the resize live via App::resize_if_needed.
+  xrandr --output HDMI-1 --mode 1280x720 --rate 60 2>/dev/null || true
   exec openbox
   ```
 
