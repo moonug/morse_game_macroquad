@@ -220,7 +220,8 @@ def main():
         if not reachable:
             raise Fail(f"cannot reach {args.user}@{args.host} over ssh "
                        "(BatchMode; check the host is up)")
-        if pi.ssh("pgrep -f key_bridge.py", check=False).returncode != 0:
+        if pi.ssh("systemctl is-active morse-bridge.service",
+                  check=False).returncode != 0:
             raise Fail(f"key bridge not running on {args.host} "
                        "(start: sudo systemctl start morse-bridge.service)")
         if pi.ssh("pgrep -x Xorg", check=False).returncode != 0:
