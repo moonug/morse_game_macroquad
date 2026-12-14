@@ -2210,19 +2210,29 @@ impl App {
                         State::Playing => {
                             // The fuse and tape move continuously. The panel,
                             // header, word, log and banner redraw on change.
+                            let seg_tape = Instant::now();
                             self.blit_cache_rect(self.renderer.tape_region_rect(13));
                             self.renderer.draw_paper_tape_live(
                                 self.renderer.tape_rect(13),
                                 &self.tape,
                                 now,
                             );
+                            if self.deep_trace {
+                                self.deep_sync();
+                                eprintln!("trace: seg tape took {:?}", seg_tape.elapsed());
+                            }
                             let panel = self.renderer.playing_panel_key(&self.state);
                             if self.region_changed("pl.panel", &panel) {
                                 self.blit_cache_rect(self.renderer.playing_panel_rect());
                                 self.renderer.draw_playing_panel(&self.state);
                             }
+                            let seg_fuse = Instant::now();
                             self.blit_cache_rect(self.renderer.playing_fuse_rect());
                             self.renderer.draw_playing_fuse(&self.state, now);
+                            if self.deep_trace {
+                                self.deep_sync();
+                                eprintln!("trace: seg fuse took {:?}", seg_fuse.elapsed());
+                            }
                             let header = self.renderer.playing_header_key(&self.state, &self.words);
                             let header_changed = self.region_changed("pl.header", &header);
                             let word = self.renderer.playing_word_key(&self.state);
@@ -2597,6 +2607,16 @@ impl App {
     }
 
     /// Restore one rect of the static cache into the CRT target.
+    /// Deep-trace segment probe: submit queued passes and drain the GPU
+    /// so per-segment timers measure execution, not just submission.
+    /// Only called under deep_trace (MORSE_TRACE=2 profiling runs).
+    fn deep_sync(&self) {
+        unsafe {
+            get_internal_gl().flush();
+            miniquad::native::gl::glFinish();
+        }
+    }
+
     fn blit_cache_rect(&self, rect: Rect) {
         // The cache can contain translucent pixels. The full path blends
         // them over black, not over the previous frame's paper or ink.
