@@ -2210,29 +2210,19 @@ impl App {
                         State::Playing => {
                             // The fuse and tape move continuously. The panel,
                             // header, word, log and banner redraw on change.
-                            let seg_tape = Instant::now();
                             self.blit_cache_rect(self.renderer.tape_region_rect(13));
                             self.renderer.draw_paper_tape_live(
                                 self.renderer.tape_rect(13),
                                 &self.tape,
                                 now,
                             );
-                            if self.deep_trace {
-                                self.deep_sync();
-                                eprintln!("trace: seg tape took {:?}", seg_tape.elapsed());
-                            }
                             let panel = self.renderer.playing_panel_key(&self.state);
                             if self.region_changed("pl.panel", &panel) {
                                 self.blit_cache_rect(self.renderer.playing_panel_rect());
                                 self.renderer.draw_playing_panel(&self.state);
                             }
-                            let seg_fuse = Instant::now();
                             self.blit_cache_rect(self.renderer.playing_fuse_rect());
                             self.renderer.draw_playing_fuse(&self.state, now);
-                            if self.deep_trace {
-                                self.deep_sync();
-                                eprintln!("trace: seg fuse took {:?}", seg_fuse.elapsed());
-                            }
                             let header = self.renderer.playing_header_key(&self.state, &self.words);
                             let header_changed = self.region_changed("pl.header", &header);
                             let word = self.renderer.playing_word_key(&self.state);
@@ -2579,6 +2569,13 @@ impl App {
 
     fn present_scene(&mut self, texture: &Texture2D, crt_on: bool) {
         let started = Instant::now();
+        if self.deep_trace {
+            // Drain the scene pass at its natural end (the camera switch
+            // below flushes it anyway): seg crtpass = scene GPU time.
+            self.deep_sync();
+            eprintln!("trace: seg crtpass took {:?}", started.elapsed());
+        }
+        let present_started = Instant::now();
         set_default_camera();
         if !crt_on {
             draw_texture_ex(
@@ -2592,6 +2589,10 @@ impl App {
                     ..Default::default()
                 },
             );
+            if self.deep_trace {
+                self.deep_sync();
+                eprintln!("trace: seg present took {:?}", present_started.elapsed());
+            }
             return;
         }
         let now = get_time() as f64;
@@ -2603,10 +2604,11 @@ impl App {
             // Not a GPU time: the camera switch above submits the scene
             // render pass, then the tube quad is queued for end_frame.
             eprintln!("trace: finish_crt took {:?}", started.elapsed());
+            self.deep_sync();
+            eprintln!("trace: seg present took {:?}", present_started.elapsed());
         }
     }
 
-    /// Restore one rect of the static cache into the CRT target.
     /// Deep-trace segment probe: submit queued passes and drain the GPU
     /// so per-segment timers measure execution, not just submission.
     /// Only called under deep_trace (MORSE_TRACE=2 profiling runs).
@@ -2614,9 +2616,20 @@ impl App {
         unsafe {
             get_internal_gl().flush();
             miniquad::native::gl::glFinish();
+            // GL_RENDERER (0x1F01): vc4 hardware vs llvmpipe matters for
+            // every perf claim on the Pi; print once, after first swap.
+            static PRINTED: std::sync::Once = std::sync::Once::new();
+            PRINTED.call_once(|| {
+                let renderer = miniquad::native::gl::glGetString(0x1F01);
+                if !renderer.is_null() {
+                    let renderer = std::ffi::CStr::from_ptr(renderer.cast());
+                    eprintln!("trace: gl renderer {}", renderer.to_string_lossy());
+                }
+            });
         }
     }
 
+    /// Restore one rect of the static cache into the CRT target.
     fn blit_cache_rect(&self, rect: Rect) {
         // The cache can contain translucent pixels. The full path blends
         // them over black, not over the previous frame's paper or ink.
