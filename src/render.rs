@@ -1604,6 +1604,15 @@ impl Renderer {
         ];
         let month_name = months[month.parse::<usize>().unwrap_or(1).saturating_sub(1)];
         // Rotate the glyphs with their baselines, without switching the compositor's camera.
+        // Linear filtering for the rotated blits only: nearest-sampling a
+        // rotated binary mask thickens diagonal strokes ~1.5x vs the
+        // reference's rotated rasterization; bilinear approximates its
+        // coverage. Restored to Nearest right after (all other text).
+        for size in [small - 4, small - 3] {
+            if let Some(atlas) = self.atlas.get(size) {
+                atlas.set_filter(FilterMode::Linear);
+            }
+        }
         let tilt = Mat4::from_translation(pm.extend(0.0)) * Mat4::from_rotation_z(-0.2);
         unsafe { get_internal_gl().quad_gl.push_model_matrix(tilt) };
         self.ink_text_centered(0.0, -13.0, "LM#9", small - 4, rgba(ink));
@@ -1616,6 +1625,15 @@ impl Renderer {
         );
         self.ink_text_centered(0.0, 14.0, year, small - 4, rgba(ink));
         unsafe { get_internal_gl().quad_gl.pop_model_matrix() };
+        // Texture filter is sampled when the batch flushes, not when the
+        // quad is queued — flush now so Linear applies to these glyphs
+        // before Nearest is restored below.
+        unsafe { get_internal_gl().flush() };
+        for size in [small - 4, small - 3] {
+            if let Some(atlas) = self.atlas.get(size) {
+                atlas.set_filter(FilterMode::Nearest);
+            }
+        }
         for i in 0..4 {
             let y = pm.y - 30.0 + i as f32 * 9.0;
             let wave = (0..)

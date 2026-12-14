@@ -1774,9 +1774,13 @@ impl App {
                 // audio.apply below); mirror toggle_ether so the state
                 // and the controller's restore-on-leave stay consistent.
                 Effect::SetEther(on) => {
+                    // No controller.sync_ether here: that sync is for the
+                    // user toggle (toggle_ether). Syncing on the ear
+                    // mute/restore effects themselves would overwrite
+                    // ether_before_ear with the muted value and leaving
+                    // ear would restore "off" instead of the user state.
                     self.ether_on = *on;
                     self.ether.set_enabled(*on, now);
-                    self.controller.sync_ether(*on);
                     if self.trace {
                         eprintln!("trace: ether set {on}");
                     }

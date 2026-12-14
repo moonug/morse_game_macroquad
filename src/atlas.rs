@@ -40,6 +40,10 @@ pub struct SizeAtlas {
 }
 
 impl SizeAtlas {
+    pub fn set_filter(&self, mode: FilterMode) {
+        self.texture.set_filter(mode);
+    }
+
     pub fn advance(&self, ch: char) -> Option<f32> {
         let idx = *self.cells.get(&(ch as u32))?;
         Some(self.advances[idx])
