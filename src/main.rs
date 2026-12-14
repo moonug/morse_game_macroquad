@@ -1813,7 +1813,13 @@ impl App {
     /// Returns None for the always-dynamic screens.
     fn cache_key(&self) -> Option<String> {
         let state = self.state.current_state;
-        let fields = cache_fields(state, &self.state, self.bridge_online())?;
+        let fields = cache_fields(
+            state,
+            &self.state,
+            self.bridge_online(),
+            &self.renderer.local_date_text(),
+            &self.renderer.status_clock_text(),
+        )?;
         Some(format!(
             "{:?}:{}x{}:{}",
             state, self.renderer.width as i32, self.renderer.height as i32, fields
@@ -2698,7 +2704,13 @@ const MENU_MORSE_IDLE_CLEAR: f64 = 4.0;
 /// screen's static layer reads. Pure, so tests can hold the invariant
 /// "a per-press field never changes the cache key" — per-press state
 /// belongs to the composite overlay.
-fn cache_fields(state: State, s: &GameState, key_online: bool) -> Option<String> {
+fn cache_fields(
+    state: State,
+    s: &GameState,
+    key_online: bool,
+    date: &str,
+    minute: &str,
+) -> Option<String> {
     match state {
         State::ShiftEnd => None,
         State::Playing => {
@@ -2717,8 +2729,9 @@ fn cache_fields(state: State, s: &GameState, key_online: bool) -> Option<String>
         }
         State::MainMenu => {
             // Static-only: the ORDERS lines and the selected note are
-            // composite overlays now.
-            Some(format!("{key_online}"))
+            // composite overlays now. The duty sheet bakes today's date,
+            // so the date belongs in the key (one rebuild per day).
+            Some(format!("{key_online}:{date}"))
         }
         State::DifficultySelect => {
             // Static-only: the cards are composite overlays (their
@@ -2727,8 +2740,8 @@ fn cache_fields(state: State, s: &GameState, key_online: bool) -> Option<String>
         }
         State::NicknameInput => {
             // Static-only: the typed callsign and the renewal line are
-            // composite overlays now.
-            Some(config::class_name(&s.difficulty).to_string())
+            // composite overlays now. The license card bakes the date.
+            Some(format!("{}:{date}", config::class_name(&s.difficulty)))
         }
         State::Ready => {
             // Static-only: the key-check verdict line is a composite
@@ -2742,8 +2755,9 @@ fn cache_fields(state: State, s: &GameState, key_online: bool) -> Option<String>
         }
         State::GameOver => {
             // The QSL card is fixed per entry; returning flips the verdict
-            // text and must rebuild.
-            Some(format!("{}:{}", s.returning, s.nickname))
+            // text and must rebuild. The card bakes date+minute, so both
+            // belong in the key (one rebuild per minute at most).
+            Some(format!("{}:{}:{date} {minute}", s.returning, s.nickname))
         }
     }
 }
@@ -3008,7 +3022,9 @@ mod tests {
     // the static layer bakes must.
     #[test]
     fn cache_keys_ignore_per_press_fields() {
-        let key = |state: State, s: &GameState| cache_fields(state, s, true).unwrap();
+        let key = |state: State, s: &GameState| {
+            cache_fields(state, s, true, "01.01.2000", "00:00").unwrap()
+        };
         let mut s = GameState::new();
 
         let base = key(State::Practice, &s);
@@ -3072,5 +3088,15 @@ mod tests {
         let base = key(State::GameOver, &s);
         s.returning = !s.returning;
         assert_ne!(key(State::GameOver, &s), base, "game over returning");
+
+        // Baked date/minute fields: a new day (or minute, for the QSL
+        // timestamp) must rebuild the static layer.
+        let s = GameState::new();
+        let day1 = cache_fields(State::MainMenu, &s, true, "01.01.2000", "00:00").unwrap();
+        let day2 = cache_fields(State::MainMenu, &s, true, "02.01.2000", "00:00").unwrap();
+        assert_ne!(day2, day1, "menu duty-sheet date");
+        let min1 = cache_fields(State::GameOver, &s, true, "01.01.2000", "00:00").unwrap();
+        let min2 = cache_fields(State::GameOver, &s, true, "01.01.2000", "00:01").unwrap();
+        assert_ne!(min2, min1, "QSL timestamp minute");
     }
 }

@@ -293,6 +293,9 @@ pub struct Renderer {
     /// Glyphs drawn without a cached halo this frame; rendered at the next
     /// frame's safe point (ensure_glow_halos, before any camera is set).
     glow_pending: std::cell::RefCell<Vec<(char, u16)>>,
+    /// Memoized status-clock text keyed by epoch minute: the text only
+    /// changes once a minute, but now_local() is a libc call per query.
+    clock_cache: std::cell::RefCell<(i64, String)>,
     /// Strength-rescaling blit material; None (shader compile failed)
     /// falls back to the original 33-draw stack.
     glow_material: Option<Material>,
@@ -416,6 +419,7 @@ impl Renderer {
             glow_cursor: std::cell::RefCell::new((0.0, 0.0, 0.0)),
             glow_halos: std::cell::RefCell::new(HashMap::new()),
             glow_pending: std::cell::RefCell::new(Vec::new()),
+            clock_cache: std::cell::RefCell::new((-1, String::new())),
             // MORSE_NO_HALO=1 forces the 33-draw fallback (A/B debugging).
             glow_material: if crate::config::env_flag("MORSE_NO_HALO") {
                 None
@@ -676,7 +680,9 @@ impl Renderer {
     /// rotated and scaled with the animated ink tint, so no camera switch
     /// disturbs the enclosing (CRT) camera.
     fn draw_stamp(&self, center: Vec2, elapsed: f64) {
-        self.ensure_stamp_face();
+        // The face is baked only at frame-top safe points (main.rs); a
+        // camera switch here would corrupt the enclosing CRT scene.
+        debug_assert!(self.stamp_ready.get(), "stamp face not baked at a safe point");
         let t = (elapsed / STAMP_DROP_SECONDS).clamp(0.0, 1.0) as f32;
         let k = 1.8 + (1.0 - 1.8) * (t * t);
         let ink = alpha(INK_RED, 0.25 + 0.6 * t);
@@ -2990,6 +2996,7 @@ impl Renderer {
             self.glow_atlas_ready.set(true);
         }
         let mut rendered = 0;
+        let mut deferred = Vec::new();
         for (ch, size) in pending {
             if self.glow_halos.borrow().contains_key(&(ch, size)) {
                 continue;
@@ -2999,10 +3006,14 @@ impl Renderer {
                     self.glow_halos.borrow_mut().insert((ch, size), halo);
                     rendered += 1;
                 }
-                // No room; the rest of the batch stays uncached (fallback
-                // draws) and re-queues next frame unless the atlas is full.
-                None => break,
+                // No room on this shelf (a tall glyph near the atlas
+                // bottom): defer this one and keep trying smaller glyphs
+                // later in the batch instead of dropping the whole tail.
+                None => deferred.push((ch, size)),
             }
+        }
+        if !deferred.is_empty() && !self.glow_atlas_full.get() {
+            self.glow_pending.borrow_mut().extend(deferred);
         }
         set_default_camera();
         if rendered > 0 {
@@ -5050,7 +5061,21 @@ impl Renderer {
     }
 
     pub fn status_clock_text(&self) -> String {
-        local_time()
+        let now = OffsetDateTime::now_local().unwrap_or_else(|_| OffsetDateTime::now_utc());
+        let minute = now.unix_timestamp() / 60;
+        let mut cache = self.clock_cache.borrow_mut();
+        if cache.0 != minute {
+            let format = time::macros::format_description!("[hour]:[minute]");
+            cache.1 = now.format(format).unwrap_or_default();
+            cache.0 = minute;
+        }
+        cache.1.clone()
+    }
+
+    /// The duty-sheet/license-card date at the current minute (see the
+    /// cache-key fields in main.rs).
+    pub fn local_date_text(&self) -> String {
+        local_date()
     }
 
     pub fn draw_status_clock(&self) {

@@ -120,7 +120,10 @@ impl PaperTape {
     /// Whether the tape's picture changes this frame. The reels, rollers
     /// and paper speckles turn with the feed like PaperTape.gd's
     /// queue_redraw, so any visible tape animates every frame; prunes as
-    /// a side effect.
+    /// a side effect. Quantizing to whole-pixel scroll steps would not
+    /// help: at 140 px/s the scroll advances >1 px on every 40 fps frame,
+    /// marks and labels move with it — accepted cost, revisit only if
+    /// the Pi frame budget needs it.
     pub fn needs_frame(&mut self, now: f64, width_px: f64) -> bool {
         self.prune(now, width_px);
         true
