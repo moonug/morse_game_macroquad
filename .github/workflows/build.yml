@@ -42,8 +42,6 @@ jobs:
           - key: pi2
           - key: pi345
           - key: rv64
-    env:
-      MORSE_SYSROOT_ROOT: ${{ runner.temp }}/morse-pi1-sysroots
     steps:
       - uses: actions/checkout@v4
       - uses: taiki-e/install-action@v2
@@ -81,6 +79,7 @@ jobs:
             cargo-${{ matrix.key }}-
       - name: Package ${{ matrix.key }}
         env:
+          MORSE_SYSROOT_ROOT: ${{ runner.temp }}/morse-pi1-sysroots
           VERSION: ${{ startsWith(github.ref, 'refs/tags/v') && github.ref_name || '' }}
         run: just package ${{ matrix.key }}
       - uses: actions/upload-artifact@v4
