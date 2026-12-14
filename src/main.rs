@@ -178,6 +178,7 @@ struct App {
     presented: Option<Texture2D>,
     trace_state: Option<State>,
     trace_practice: Option<String>,
+    trace_playing: Option<String>,
     /// The receiver's paper tape (port of PaperTape.gd): marks, labels and
     /// the TX lamp drawn over the cached static tape while keying.
     tape: PaperTape,
@@ -730,6 +731,7 @@ impl App {
                 .unwrap_or(false),
             trace_state: None,
             trace_practice: None,
+            trace_playing: None,
             tape: PaperTape::new(),
             tape_state: State::MainMenu,
             tape_prev: false,
@@ -1830,6 +1832,32 @@ impl App {
         }
         if self.state.current_state != State::Practice {
             self.trace_practice = None;
+        }
+        // The Playing counterpart of the practice line above: current word
+        // and letter index, so key-driven drivers (demo capture, E2E) can
+        // key the shown word back instead of guessing entropy-seeded words.
+        // fields: mode:word:letter_index:words_completed:message_sent:
+        // telegrams_delivered:telegram_index:telegram_words
+        if self.trace && self.state.current_state == State::Playing {
+            let s = &self.state;
+            let line = format!(
+                "{}:{}:{}:{}:{}:{}:{}:{}",
+                s.mode,
+                s.current_word,
+                s.current_letter_index,
+                s.words_completed,
+                s.message_sent,
+                s.telegrams_delivered(),
+                self.words.telegram_index,
+                self.words.telegram_words.len()
+            );
+            if self.trace_playing.as_deref() != Some(line.as_str()) {
+                eprintln!("trace: playing {line} at {now:.2}");
+                self.trace_playing = Some(line);
+            }
+        }
+        if self.state.current_state != State::Playing {
+            self.trace_playing = None;
         }
         self.state.update_cursor(now);
         self.update_key_commands(now);
