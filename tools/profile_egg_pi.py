@@ -26,6 +26,7 @@ Runs are kept short (~45s) with cooldowns; a lost Pi aborts the profile
 
 import os
 import re
+import signal
 import statistics
 import subprocess
 import sys
@@ -33,7 +34,7 @@ import time
 
 PI = "%s@%s" % (os.environ["MORSE_PI_USER"], os.environ["MORSE_PI_HOST"]) \
     if "MORSE_PI_USER" in os.environ else os.environ.get("MORSE_PI_HOST", "")
-GAME = "/tmp/morse-pi1"
+GAME = "/home/moonug/morse-pi1/morse-pi1"
 LOG = "/tmp/morse-egg-profile.log"
 
 RUNS = [
@@ -74,10 +75,12 @@ EGG_LINE = re.compile(r"trace: egg frame took ([\d.]+)(m?s|\u00b5s|ns|s) t=([\d.
 
 
 def ssh(cmd, timeout=40, check=True):
-    r = subprocess.run(
-        ["ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=10", PI, cmd],
-        capture_output=True, text=True, timeout=timeout,
-    )
+    argv = ["ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=10", PI, cmd]
+    try:
+        r = subprocess.run(argv, capture_output=True, text=True,
+                           timeout=timeout)
+    except subprocess.TimeoutExpired:
+        r = subprocess.CompletedProcess(argv, 124, "", "ssh timed out")
     if check and r.returncode != 0:
         raise SystemExit(f"ssh failed ({r.returncode}): {cmd}\n{r.stderr.strip()}")
     return r
@@ -133,7 +136,9 @@ def parse(log):
 def one_run(name, env):
     envs = " ".join(f"{k}={v}" for k, v in env.items())
     ssh(f"pkill -f '^{GAME}' 2>/dev/null; rm -f {LOG}; true")
-    ssh(f"setsid nohup env DISPLAY=:0 MORSE_TRACE=1 {envs} {GAME} "
+    # exec so the cmdline is the bare GAME path matching the anchored
+    # pkill cleanup (an env-led cmdline leaks past it).
+    ssh(f"setsid nohup bash -c 'DISPLAY=:0 MORSE_TRACE=1 {envs} exec {GAME}' "
         f"</dev/null >{LOG} 2>&1 & sleep 0.5; echo started")
     # Boot: audio init + power-on. Poll for the menu being up.
     for _ in range(24):
@@ -159,7 +164,24 @@ def one_run(name, env):
     return stats
 
 
+def restore_kiosk(was_active):
+    if not was_active:
+        return
+    ssh("sudo systemctl start morse-game.service", check=False)
+    for _ in range(24):
+        if ssh("systemctl is-active --quiet morse-game.service",
+               check=False).returncode == 0:
+            return
+        time.sleep(5)
+    print("FAIL: morse-game.service did not reach active after restore "
+          "— start it manually", file=sys.stderr)
+
+
 def main():
+    if not PI or PI.endswith("@"):
+        raise SystemExit("set MORSE_PI_HOST (and optionally MORSE_PI_USER)")
+    signal.signal(signal.SIGTERM,
+                  lambda *_: (_ for _ in ()).throw(SystemExit(143)))
     only = sys.argv[1:] or None
     if only:
         unknown = [n for n in only if n not in {name for name, _ in RUNS}]
@@ -170,8 +192,17 @@ def main():
         raise SystemExit("key bridge not running on the Pi")
     if ssh("systemctl is-active morse-xorg", check=False).stdout.strip() != "active":
         raise SystemExit("morse-xorg not active on the Pi")
+    if ssh(f"test -x {GAME}", check=False).returncode != 0:
+        raise SystemExit(f"{GAME} missing on the Pi")
+    kiosk_was_active = ssh(
+        "systemctl show -p ActiveState --value morse-game.service",
+        check=False).stdout.strip() in ("active", "activating")
     results = {}
     try:
+        # Stop the kiosk unit so exactly one instance binds UDP 5005
+        # (the profile game must receive the injected "88").
+        if kiosk_was_active:
+            ssh("sudo systemctl stop morse-game.service")
         for name, env in RUNS:
             if only and name not in only:
                 continue
@@ -180,8 +211,12 @@ def main():
                 raise SystemExit("Pi went offline mid-profile — STOP, hardware look (story rule)")
             time.sleep(COOLDOWN_S)
     finally:
-        # Never leave the game running on the Pi after a failed run.
+        # Never leave the game running on the Pi after a failed run;
+        # hand UDP 5005 back to the kiosk unit it came from.
         ssh(f"pkill -f '^{GAME}' 2>/dev/null; true", check=False)
+        ssh("for i in $(seq 1 15); do pgrep -x morse-pi1 >/dev/null || "
+            "break; sleep 1; done; true", check=False)
+        restore_kiosk(kiosk_was_active)
     base = results.get("baseline")
     if base and len(results) > 1:
         print("\nshares vs baseline (wall median, ms):")

@@ -40,6 +40,7 @@ import gzip
 import os
 import re
 import select
+import signal
 import struct
 import subprocess
 import sys
@@ -524,18 +525,27 @@ def main():
     note("run started " + time.strftime("%Y-%m-%d %H:%M:%S %z"))
 
     pi = Pi(args.host, args.user)
+    signal.signal(signal.SIGTERM, lambda *_: (_ for _ in ()).throw(SystemExit(143)))
     log = keyer = None
     kiosk_was_active = False
     try:
-        # Prior kiosk state, captured before anything can fail, so the
-        # finally restores exactly what it found.
-        kiosk_was_active = pi.ssh(
-            "systemctl is-active --quiet morse-game.service",
-            check=False).returncode == 0
-        # Preflight: fail fast with a clear error, never a hang.
-        if pi.ssh("true", check=False).returncode != 0:
+        # Preflight: fail fast with a clear error, never a hang. Retried:
+        # a busy Pi 1B routinely refuses the first attempts.
+        reachable = False
+        for _ in range(5):
+            if pi.ssh("true", check=False).returncode == 0:
+                reachable = True
+                break
+            time.sleep(10)
+        if not reachable:
             raise Fail(f"cannot reach {args.user}@{args.host} over ssh "
                        "(BatchMode; check the host is up)")
+        # Prior kiosk state after reachability, 'activating' counts as
+        # running (boot probes) — same rule as the practice driver.
+        state = pi.ssh("systemctl show -p ActiveState --value "
+                       "morse-game.service",
+                       check=False).stdout.strip()
+        kiosk_was_active = state in ("active", "activating")
         if pi.ssh("systemctl is-active morse-bridge.service",
                   check=False).returncode != 0:
             raise Fail(f"key bridge not running on {args.host} "
@@ -565,7 +575,7 @@ def main():
         poweron = None
         if "poweron" in selected:
             poweron = Grabber(pi, artifacts, "po", events)
-        pi.ssh(f"setsid nohup env DISPLAY=:0 MORSE_TRACE=1 {GAME} "
+        pi.ssh(f"setsid nohup bash -c 'DISPLAY=:0 MORSE_TRACE=1 exec {GAME}' "
                f"</dev/null >{GAME_LOG} 2>&1 & sleep 0.5; echo started")
         note("game started" + (" (power-on grabber already streaming)"
                                if poweron else ""))
@@ -737,11 +747,28 @@ def main():
             keyer.stop()
         if log:
             log.stop()
-        # Kill only the game we started; the key bridge stays up.
+        # Kill only the game we started; the key bridge stays up. Wait
+        # for it to exit so it cannot still hold UDP 5005 when the kiosk
+        # game starts back (the kiosk bind failure is silent).
         pi.ssh(f"pkill -f '^{GAME}' 2>/dev/null; true", check=False)
-        # Restore the kiosk only if it was running before our stop.
+        pi.ssh("for i in $(seq 1 15); do pgrep -x morse-pi1 >/dev/null || "
+               "break; sleep 1; done; true", check=False)
+        if pi.ssh("pgrep -x morse-pi1", check=False).returncode == 0:
+            print("FAIL: test game still alive after 15s — UDP 5005 may "
+                  "race the kiosk restart", file=sys.stderr)
+        # Restore the kiosk only if it was running before our stop, and
+        # verify it actually came up.
         if kiosk_was_active:
             pi.ssh("sudo systemctl start morse-game.service", check=False)
+            for _ in range(24):
+                if pi.ssh("systemctl is-active --quiet morse-game.service",
+                          check=False).returncode == 0:
+                    break
+                time.sleep(5)
+            else:
+                print("FAIL: morse-game.service did not reach active "
+                      "after restore — start it manually",
+                      file=sys.stderr)
 
 
 if __name__ == "__main__":
