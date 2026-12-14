@@ -240,6 +240,9 @@ def main():
         # Audio init is sliced across frames; Done must fire or the tube
         # stays dark and audio dead while later waits still pass.
         log.wait_for(r"trace: audio init done", 120, "audio init complete")
+        # Settle: a ~10s post-init frame stall can split the keyed
+        # letter (observed 2026-12-14: R decoded as '.' + '-.').
+        time.sleep(10)
 
         # Enter practice with R.
         keyer.key(MORSE["R"], "R")

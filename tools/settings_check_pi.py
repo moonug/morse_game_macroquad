@@ -99,7 +99,9 @@ def main():
                              ssh(f"tail -5 {LOG} 2>/dev/null",
                                  check=False).stdout.strip())
         wait_log("audio init done", 90, "audio init")
-        time.sleep(5)  # power-on + settle
+        # Settle: a ~10s post-init frame stall can split the keyed
+        # letter (observed 2026-12-14 on the practice driver).
+        time.sleep(10)
 
         key(".--.")  # P: open Settings
         wait_log("state Settings", 60, "settings screen")
