@@ -13,6 +13,7 @@ const SHEETS: &[(u16, &[u8])] = &[
     (13, include_bytes!("../assets/fonts/atlas/13.png")),
     (15, include_bytes!("../assets/fonts/atlas/15.png")),
     (17, include_bytes!("../assets/fonts/atlas/17.png")),
+    (18, include_bytes!("../assets/fonts/atlas/18.png")),
     (19, include_bytes!("../assets/fonts/atlas/19.png")),
     (21, include_bytes!("../assets/fonts/atlas/21.png")),
     (31, include_bytes!("../assets/fonts/atlas/31.png")),

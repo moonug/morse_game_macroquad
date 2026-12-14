@@ -1570,7 +1570,7 @@ impl Renderer {
             inner.x + inner.w / 2.0,
             inner.y + 11.0,
             "LM#9",
-            small - 2,
+            small - 3,
             rgba(INK_BLUE),
         );
         let c = vec2(inner.x + inner.w / 2.0, inner.y + inner.h / 2.0 - 2.0);
@@ -1611,7 +1611,7 @@ impl Renderer {
             0.0,
             1.0,
             &format!("{day} {month_name}"),
-            small - 2,
+            small - 3,
             rgba(ink),
         );
         self.ink_text_centered(0.0, 14.0, year, small - 4, rgba(ink));
@@ -4129,7 +4129,7 @@ impl Renderer {
                 left + label_w,
                 y - 4.0,
                 "2 ERRORS MAX EACH",
-                small - 2,
+                small - 3,
                 alpha(INK, 0.55),
             );
         }
@@ -5203,6 +5203,8 @@ impl Renderer {
         list.extend(UI.chars().map(|ch| (ch, 21)));
         // 17: the callsign table on the license card.
         list.extend(ALNUM.chars().map(|ch| (ch, 17)));
+        // 18: postage/postmark stamp text and the telegram license card.
+        list.extend(ALNUM.chars().map(|ch| (ch, 18)));
         list.extend("!".chars().map(|ch| (ch, 63)));
         list
     }
@@ -5409,6 +5411,7 @@ fn font_metrics(size: u16) -> (f32, f32, f32) {
         (13, 7.0, 14.0, 10.0),
         (15, 8.0, 16.0, 12.0),
         (17, 10.0, 18.0, 13.0),
+        (18, 10.0, 19.0, 14.0),
         (19, 11.0, 20.0, 15.0),
         (21, 12.0, 22.0, 16.0),
         (31, 17.0, 32.0, 24.0),

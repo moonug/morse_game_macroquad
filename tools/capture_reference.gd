@@ -16,7 +16,7 @@ var REEL_CELL := 72
 const TAPE_FRAMES := 48
 
 # Sizes the port's font_metrics table carries.
-const GLYPH_SIZES := [13, 15, 17, 19, 21, 31, 32, 34, 42, 63, 105]
+const GLYPH_SIZES := [13, 15, 17, 18, 19, 21, 31, 32, 34, 42, 63, 105]
 # Decimal codepoints of the non-ASCII characters the game draws through the
 # font: box/line and block elements not intercepted by _draw_box_char plus
 # the em dash. Printable ASCII (33..126) is added in code.
@@ -299,7 +299,7 @@ func _export_reference_assets(main: Control) -> void:
         "advance_m": font.get_char_size(ord("M"), main.font_size).x,
         "height": font.get_height(main.font_size),
         "ascent": font.get_ascent(main.font_size),
-        "size_metrics": _font_size_metrics(font, [13, 15, 17, 19, 21, 31, 32, 34, 42, 63, 105]),
+        "size_metrics": _font_size_metrics(font, [13, 15, 17, 18, 19, 21, 31, 32, 34, 42, 63, 105]),
         "viewport": [_size.x, _size.y],
         "cols": main.cols,
         "rows": main.rows,
