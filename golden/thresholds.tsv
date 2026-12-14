@@ -1,4 +1,10 @@
-# screen	size	rmse_max	ae_max  (baseline from README table +10%, rounded up; re-baseline is a deliberate edit); ae_max "-" = AE not gated (CRT rows)
+# screen	size	rmse_max	ae_max  (flat: baseline from README table +10%, rounded up; re-baseline is a deliberate edit); ae_max "-" = AE not gated (CRT rows)
+# CRT rows re-baselined 2026-12-14: references re-captured with the settled
+# tube (harness waits for the power tween; the 92a6ed0 baseline caught the
+# glow mid-fade and was washed ~+40 on darks). Threshold = worst observed
+# capture RMSE across runs x1.1 (capture jitter: tube-open timing, reel and
+# speckle phase). Measured parity is ~110-530; a real rendering regression
+# (scanline removal, wash) moves RMSE by thousands.
 main	1024x768	1747	23473
 main	1280x720	1627	23429
 main-morse	1024x768	1628	23096
@@ -19,21 +25,21 @@ game_over	1024x768	1798	25255
 game_over	1280x720	1641	25674
 shift_end	1024x768	1197	19617
 shift_end	1280x720	1229	19869
-main-crt	1024x768	6866	-
-main-crt	1280x720	8272	-
-difficulty-crt	1024x768	8118	-
-difficulty-crt	1280x720	7067	-
-nickname-crt	1024x768	7677	-
-nickname-crt	1280x720	4072	-
-ready-crt	1024x768	8328	-
-ready-crt	1280x720	8371	-
-playing-crt	1024x768	6018	-
-playing-crt	1280x720	7143	-
-practice-crt	1024x768	9166	-
-practice-crt	1280x720	5224	-
-high_scores-crt	1024x768	8141	-
-high_scores-crt	1280x720	5704	-
-game_over-crt	1024x768	7448	-
-game_over-crt	1280x720	6067	-
-shift_end-crt	1024x768	9041	-
-shift_end-crt	1280x720	5713	-
+main-crt	1024x768	329	-
+main-crt	1280x720	315	-
+difficulty-crt	1024x768	370	-
+difficulty-crt	1280x720	304	-
+nickname-crt	1024x768	584	-
+nickname-crt	1280x720	532	-
+ready-crt	1024x768	246	-
+ready-crt	1280x720	177	-
+playing-crt	1024x768	256	-
+playing-crt	1280x720	211	-
+practice-crt	1024x768	236	-
+practice-crt	1280x720	184	-
+high_scores-crt	1024x768	259	-
+high_scores-crt	1280x720	206	-
+game_over-crt	1024x768	219	-
+game_over-crt	1280x720	163	-
+shift_end-crt	1024x768	350	-
+shift_end-crt	1280x720	321	-

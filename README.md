@@ -97,22 +97,25 @@ tools/compare_golden.sh "golden/reference/$s-crt-$size.png" "golden/actual/$s-cr
 CRT rows are RMSE-gated only: AE(2%) saturates on scanline imagery (the
 scanline micro-phase between Godot's overlay and the port's tube shifts most
 pixels beyond the fuzz, so AE carries no signal) and its threshold column is
-the `-` sentinel. These thresholds preserve a historical regression
-baseline. They do not measure pixel parity.
+the `-` sentinel. The thresholds measure pixel parity against the settled
+tube (2026-12-14 re-baseline): the 92a6ed0 baseline caught the Overlay
+power-on tween mid-fade and stored washed references (~+40 on darks), which
+the e63767e harness fix (wait for the tween) no longer reproduces.
 
-CRT golden baseline (masked RMSE, lower is better; AE(2%) not gated):
+CRT golden baseline (masked RMSE, lower is better; AE(2%) not gated;
+references re-captured 2026-12-14 with the settled tube):
 
 | screen      | 1024x768 RMSE | 1280x720 RMSE |
 |-------------|---------------|---------------|
-| main        | 6242          | 7520          |
-| difficulty  | 7380          | 6424          |
-| nickname    | 6979          | 3701          |
-| ready       | 7570          | 7610          |
-| playing     | 5470          | 6494          |
-| practice    | 8333          | 4749          |
-| high_scores | 7400          | 5185          |
-| game_over   | 6770          | 5515          |
-| shift_end   | 8219          | 5194          |
+| main        | 251           | 255           |
+| difficulty  | 294           | 276           |
+| nickname    | 530           | 483           |
+| ready       | 150           | 127           |
+| playing     | 163           | 164           |
+| practice    | 136           | 135           |
+| high_scores | 167           | 159           |
+| game_over   | 110           | 148           |
+| shift_end   | 318           | 291           |
 
 Golden baseline (masked RMSE / AE(2%) pixels, lower is better):
 
