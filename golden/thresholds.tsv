@@ -5,13 +5,14 @@
 # capture RMSE across runs x1.1 (capture jitter: tube-open timing, reel and
 # speckle phase). Measured parity is ~110-530; a real rendering regression
 # (scanline removal, wash) moves RMSE by thousands.
-# 2026-12-14 (later): the six 1280x720 CRT rows re-baselined again to worst
+# 2026-12-14 (later): the 1280x720 CRT rows re-baselined again to worst
 # observed x1.15. Captures are deterministic back-to-back but land in
 # timing-dependent phase buckets under varying load (playing 223-255,
-# practice 202-236, high_scores 219-251, game_over 185-222, ready 197-232;
-# difficulty improved to 227-245 after the 18px atlas sheet fixed the
-# license-card text). The residual is diffuse micro-phase (AE <0.12% of
-# pixels; paper/corner/scanline means match the reference to <0.5).
+# practice 202-236, high_scores 219-251, game_over 185-222, ready 197-232,
+# main 319-332, shift_end 312-321; difficulty improved to 227-245 after
+# the 18px atlas sheet fixed the license-card text). The residual is
+# diffuse micro-phase (AE <0.25% of pixels; paper/corner/scanline means
+# match the reference to <0.5).
 main	1024x768	1747	23473
 main	1280x720	1627	23429
 main-morse	1024x768	1628	23096
@@ -33,7 +34,7 @@ game_over	1280x720	1641	25674
 shift_end	1024x768	1197	19617
 shift_end	1280x720	1229	19869
 main-crt	1024x768	329	-
-main-crt	1280x720	315	-
+main-crt	1280x720	385	-
 difficulty-crt	1024x768	370	-
 difficulty-crt	1280x720	285	-
 nickname-crt	1024x768	584	-
@@ -49,4 +50,4 @@ high_scores-crt	1280x720	290	-
 game_over-crt	1024x768	219	-
 game_over-crt	1280x720	260	-
 shift_end-crt	1024x768	350	-
-shift_end-crt	1280x720	321	-
+shift_end-crt	1280x720	370	-
