@@ -315,6 +315,17 @@ impl App {
         };
         let mut state = GameState::new();
         let mut words = WordGenerator::new();
+        if args.interactive {
+            // Operator-supplied telegrams (Godot user://telegrams.json):
+            // load when present; a broken file is reported but must not
+            // brick the kiosk, so play continues without customs.
+            let custom_path = data_path("telegrams.json");
+            if custom_path.exists() {
+                if let Err(problem) = words.load_custom_telegrams(&custom_path) {
+                    eprintln!("words: {problem} Continuing without custom telegrams.");
+                }
+            }
+        }
         let mut scores = if args.interactive {
             HighScores::new(
                 data_path("high_scores.json"),

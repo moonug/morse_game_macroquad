@@ -316,14 +316,22 @@ impl WordGenerator {
     }
 
     pub fn load_custom_telegrams(&mut self, path: &std::path::Path) -> Result<(), String> {
-        self.custom_telegrams.clear();
-        self.featured_ids.clear();
+        // Parse into temporaries and swap only on success, so a failed
+        // reload keeps any previously loaded valid set.
+        let len = std::fs::metadata(path)
+            .map(|meta| meta.len())
+            .map_err(|error| format!("Cannot open {}: {error}.", path.display()))?;
+        if len > 16 * 1024 * 1024 {
+            return Err(format!("{}: file too large.", path.display()));
+        }
         let text = std::fs::read_to_string(path)
             .map_err(|error| format!("Cannot open {}: {error}.", path.display()))?;
         let entries: Vec<CustomTelegram> =
             serde_json::from_str(&text).map_err(|error| format!("{}: {error}", path.display()))?;
         let mut seen = HashSet::new();
-        for entry in entries {
+        let mut custom = Vec::new();
+        let mut featured = HashSet::new();
+        for entry in entries.into_iter().take(4096) {
             let Some(id) = entry.id else { continue };
             let Some(text) = entry.text else { continue };
             if id.len() != 2
@@ -332,7 +340,7 @@ impl WordGenerator {
             {
                 continue;
             }
-            if !valid_telegram_text(&text) {
+            if text.chars().count() > 2000 || !valid_telegram_text(&text) {
                 continue;
             }
             let telegram = Telegram {
@@ -341,13 +349,15 @@ impl WordGenerator {
                 text,
             };
             if entry.featured {
-                self.featured_ids.insert(telegram.id());
+                featured.insert(telegram.id());
             }
-            self.custom_telegrams.push(telegram);
+            custom.push(telegram);
         }
-        if self.custom_telegrams.is_empty() {
+        if custom.is_empty() {
             return Err(format!("{}: no valid telegrams.", path.display()));
         }
+        self.custom_telegrams = custom;
+        self.featured_ids = featured;
         Ok(())
     }
 

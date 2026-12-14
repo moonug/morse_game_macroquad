@@ -1,2 +1,6 @@
 [target.arm-unknown-linux-gnueabihf]
 linker = "./zig-cc.sh"
+# The Pi 1B (ARM1176JZF-S) SIGILLs on generic ARM codegen; pin the CPU
+# here so a plain target build cannot silently produce an unbootable
+# binary (RUSTFLAGS env, when set, overrides this table — keep it in sync).
+rustflags = ["-C", "target-cpu=arm1176jzf-s"]
