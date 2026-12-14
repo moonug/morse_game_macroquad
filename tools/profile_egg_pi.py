@@ -178,7 +178,9 @@ def main():
         if unknown:
             raise SystemExit(f"unknown run names: {', '.join(unknown)} "
                              f"(known: {', '.join(name for name, _ in RUNS)})")
-    if ssh("pgrep -f key_bridge.py", check=False).returncode != 0:
+    # The deployed bridge may be the native binary, not key_bridge.py;
+    # the unit is the stable contract.
+    if ssh("systemctl is-active morse-bridge.service", check=False).stdout.strip() != "active":
         raise SystemExit("key bridge not running on the Pi")
     if ssh("systemctl is-active morse-xorg", check=False).stdout.strip() != "active":
         raise SystemExit("morse-xorg not active on the Pi")
