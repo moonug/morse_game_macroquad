@@ -3389,7 +3389,11 @@ fn watchdog_pet() {
     if reserved + name.len() >= sockaddr.sun_path.len() {
         return;
     }
-    sockaddr.sun_path[reserved..reserved + name.len()].copy_from_slice(name);
+    // c_char is u8 on ARM Linux, i8 on x86_64 — cast per byte instead
+    // of copy_from_slice so the watchdog compiles on every arch.
+    for (i, b) in name.iter().enumerate() {
+        sockaddr.sun_path[reserved + i] = *b as libc::c_char;
+    }
     let len = (path_offset + reserved + name.len()) as libc::socklen_t;
     let msg = b"WATCHDOG=1\n";
     unsafe {
