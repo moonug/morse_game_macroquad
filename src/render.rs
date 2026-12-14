@@ -632,7 +632,10 @@ impl Renderer {
     pub fn draw_difficulty_dynamic(&self, state: &GameState, anim: &LicenseAnim) {
         let card_cols = (self.cols - 10) / 3;
         for i in 0..3 {
-            let cls = state.difficulty_options[i].action;
+            let Some(option) = state.difficulty_options.get(i) else {
+                continue;
+            };
+            let cls = option.action;
             let selected = i == state.selected_difficulty_index;
             let lift = smoothstep(anim.card_lift[i]);
             let mut rect = Rect::new(
@@ -3113,13 +3116,21 @@ impl Renderer {
                     continue;
                 }
                 let cx = start_x + (i as f32 + 0.5) * slot_w;
-                self.neon_halo(vec2(cx, letter_center_y), ch, big, styles[i]);
+                let style = styles
+                    .get(i)
+                    .copied()
+                    .unwrap_or((config::colors::TEXT, NEON_GLOW_ORANGE, 0.6));
+                self.neon_halo(vec2(cx, letter_center_y), ch, big, style);
             }
             gl_use_default_material();
         }
         for (i, ch) in letters.chars().enumerate() {
             let cx = start_x + (i as f32 + 0.5) * slot_w;
-            self.neon_core(vec2(cx, letter_center_y), ch, big, styles[i]);
+            let style = styles
+                .get(i)
+                .copied()
+                .unwrap_or((config::colors::TEXT, NEON_GLOW_ORANGE, 0.6));
+            self.neon_core(vec2(cx, letter_center_y), ch, big, style);
             if i as i32 <= show_hint_upto {
                 let code = morse::encode_char(ch).unwrap();
                 self.draw_morse(
@@ -3142,7 +3153,14 @@ impl Renderer {
         let styles: Vec<(Rgba, Rgba, f32)> = word
             .chars()
             .enumerate()
-            .map(|(i, _)| self.letter_style(&state.letter_colors[i], i == idx))
+            .map(|(i, _)| {
+                let color = state
+                    .letter_colors
+                    .get(i)
+                    .map(String::as_str)
+                    .unwrap_or("white");
+                self.letter_style(color, i == idx)
+            })
             .collect();
         self.draw_big_letters(top_row, word, &styles, idx as i32);
     }
@@ -4307,11 +4325,14 @@ impl Renderer {
             self.ink_text(key_x, ly, option.key, small, INK_RED);
         }
         let y = row_y(6);
-        let selected = &state.menu_options[state.selected_menu_index];
+        let selected_note = state
+            .menu_options
+            .get(state.selected_menu_index)
+            .map_or("", |option| option.note);
         self.ink_text(
             left,
             y,
-            &format!("> {}", selected.note),
+            &format!("> {}", selected_note),
             small,
             alpha(INK, 0.65),
         );

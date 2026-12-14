@@ -63,6 +63,13 @@ fn burst(samples: usize, freq: f64) -> Vec<u8> {
 /// Radio._render_cw: dit/dah bursts, 1-unit intra-letter gaps, 3 after each
 /// letter, 7 more after each word.
 pub fn render_cw_wav(text: &str, wpm: f64, freq: f64) -> Vec<u8> {
+    // Guard the allocation below: wpm<=0 or non-finite would mean an
+    // unbounded burst buffer. Production callers pass 12-22.
+    let wpm = if wpm.is_finite() && wpm > 0.0 {
+        wpm.clamp(5.0, 60.0)
+    } else {
+        15.0
+    };
     let unit = (RATE as f64 * 1.2 / wpm) as usize;
     let dit = burst(unit, freq);
     let dah = burst(unit * 3, freq);
@@ -277,6 +284,9 @@ fn stamp_wav() -> Vec<u8> {
 /// touches down, slow grain for roughness.
 fn pen_sign_wav(speeds: &[f32], seconds: f64) -> Vec<u8> {
     let n = (RATE as f64 * seconds) as usize;
+    if speeds.is_empty() {
+        return wav(vec![0u8; n * 2]);
+    }
     let mut data = Vec::with_capacity(n * 2);
     let peak = speeds.iter().fold(0.001f32, |a, &b| a.max(b)) as f64;
     let mut seed = 0x2545F4914F6CDD1Du64;

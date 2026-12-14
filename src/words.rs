@@ -292,7 +292,7 @@ impl WordGenerator {
             && self.novice_level > 0
             && rng.chance(Self::LONGER_CHANCE)
         {
-            &self.novice_longer[self.novice_level]
+            &self.novice_longer[self.novice_level.min(2)]
         } else if self.difficulty == "easy" {
             &self.easy_words
         } else {

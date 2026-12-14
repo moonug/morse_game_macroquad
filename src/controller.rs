@@ -561,15 +561,24 @@ impl GameController {
                 state.practice_queue.push(next);
             }
             state.practice_letter = state.practice_queue.remove(0);
-            let next = self.random_free_char(state.practice_queue.last().unwrap());
+            let previous = state
+                .practice_queue
+                .last()
+                .map(String::as_str)
+                .unwrap_or(&state.practice_letter);
+            let next = self.random_free_char(previous);
             state.practice_queue.push(next);
             state.practice_letter_color = "white".to_string();
             return effects;
         }
-        let learned = &Self::KOCH_ORDER[..state.practice_level];
+        let level = state.practice_level.min(Self::KOCH_ORDER.len());
+        let learned = &Self::KOCH_ORDER[..level];
         let mut letter = state.practice_letter.clone();
         while letter == state.practice_letter {
             let chars: Vec<char> = learned.chars().collect();
+            if chars.is_empty() {
+                break;
+            }
             letter = if self.rng.chance(0.5) {
                 chars[chars.len() - 1].to_string()
             } else {

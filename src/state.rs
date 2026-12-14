@@ -268,9 +268,13 @@ impl GameState {
 
     pub fn selected_menu_action(&self) -> &'static str {
         if self.current_state == State::MainMenu {
-            self.menu_options[self.selected_menu_index].action
+            self.menu_options
+                .get(self.selected_menu_index)
+                .map_or("", |option| option.action)
         } else if self.current_state == State::DifficultySelect {
-            self.difficulty_options[self.selected_difficulty_index].action
+            self.difficulty_options
+                .get(self.selected_difficulty_index)
+                .map_or("", |option| option.action)
         } else {
             ""
         }
@@ -488,6 +492,9 @@ impl Default for GameState {
 }
 
 fn wrap_index(index: usize, direction: isize, len: usize) -> usize {
+    if len == 0 {
+        return 0;
+    }
     (index as isize + direction).rem_euclid(len as isize) as usize
 }
 

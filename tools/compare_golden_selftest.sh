@@ -6,7 +6,7 @@ set -uo pipefail
 
 here="$(cd "$(dirname "$0")" && pwd)"
 compare="$here/compare_golden.sh"
-tmp="${TMPDIR:-/tmp}/compare-golden-selftest.$$"
+tmp="$(mktemp -d "${TMPDIR:-/tmp}/compare-golden-selftest.XXXXXX")"
 mkdir -p "$tmp/bin"
 trap 'rm -rf "$tmp"' EXIT
 
@@ -33,6 +33,10 @@ magick -size 128x64 xc:black "$tmp/actual-small.png"
 cp "$tmp/selftest-256x64.png" "$tmp/unknown-256x64.png"
 cp "$tmp/selftest-256x64.png" "$tmp/selftest-128x64.png" # misnamed: 256x64 pixels
 
+for f in selftest-256x64.png actual-same.png actual-white.png actual-small.png; do
+  [[ -s "$tmp/$f" ]] || { echo "FAIL fixture generation: $f missing" >&2; exit 2; }
+done
+
 fails=0
 run() { # name expected_code cmd...
   local name="$1" want="$2" rc=0
@@ -41,6 +45,7 @@ run() { # name expected_code cmd...
   if [[ "$want" == "$rc" ]]; then echo "ok   $name (exit $rc)"; else echo "FAIL $name (want $want, got $rc)"; fails=1; fi
 }
 
+run "missing args" 2 "$compare"
 run "pass on identical" 0 "$compare" "$tmp/selftest-256x64.png" "$tmp/actual-same.png" "$tmp/d1.png"
 run "breach on black-vs-white" 1 "$compare" "$tmp/selftest-256x64.png" "$tmp/actual-white.png" "$tmp/d2.png"
 run "AE-only breach" 1 "$compare" "$tmp/selftest_ae-256x64.png" "$tmp/actual-slightly.png" "$tmp/d3.png"

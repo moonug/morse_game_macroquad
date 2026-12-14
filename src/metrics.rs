@@ -1,7 +1,6 @@
 #[derive(Debug, Default)]
 pub struct FrameStats {
     samples: Vec<f64>,
-    pub redraws: u64,
 }
 
 impl FrameStats {
@@ -20,7 +19,13 @@ impl FrameStats {
         }
         let mut sorted = self.samples.clone();
         sorted.sort_by(f64::total_cmp);
-        let index = (percentile * sorted.len() as f64).ceil().max(1.0) as usize - 1;
+        let p = if percentile.is_finite() {
+            percentile.clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        let index = ((p * sorted.len() as f64).ceil().max(1.0) as usize - 1)
+            .min(sorted.len() - 1);
         Some(sorted[index])
     }
 

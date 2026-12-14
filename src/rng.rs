@@ -40,7 +40,9 @@ impl Rng {
     }
 
     pub fn index(&mut self, len: usize) -> usize {
-        debug_assert!(len > 0);
+        if len == 0 {
+            return 0;
+        }
         (self.next_u64() % len as u64) as usize
     }
 }

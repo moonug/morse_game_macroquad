@@ -1,6 +1,11 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
+if [[ $# -lt 3 ]]; then
+  echo "usage: compare_golden.sh <reference.png> <actual.png> <diff.png> [--exact]" >&2
+  exit 2
+fi
+
 ref="$1"
 actual="$2"
 diff_out="$3"
@@ -81,8 +86,9 @@ if [[ "$name" == shift_end-* ]]; then
   mask_args+=(-draw "rectangle ${bar_x0},${bar_y0} ${bar_x1},$((bar_y0 + 20))")
 fi
 
-tmp_ref="${TMPDIR:-/tmp}/golden-ref-masked.png"
-tmp_actual="${TMPDIR:-/tmp}/golden-actual-masked.png"
+tmp_ref="$(mktemp "${TMPDIR:-/tmp}/golden-ref-masked.XXXXXX").png"
+tmp_actual="$(mktemp "${TMPDIR:-/tmp}/golden-actual-masked.XXXXXX").png"
+trap 'rm -f "$tmp_ref" "$tmp_actual"' EXIT
 magick "$ref" "${mask_args[@]}" "$tmp_ref" || { echo "magick mask failed: $ref" >&2; exit 2; }
 magick "$actual" "${mask_args[@]}" "$tmp_actual" || { echo "magick mask failed: $actual" >&2; exit 2; }
 
