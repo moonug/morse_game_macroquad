@@ -23,6 +23,9 @@ version=${version#v}
 name="morse-pi1-$key-$version"
 dist="$ROOT/target/dist"
 mkdir -p "$dist"
+# Drop stale packages (CI restores target/ from cache, dist included):
+# artifact uploads glob target/dist/* and must see only this build.
+rm -f "$dist"/morse-pi1-*.tar.xz "$dist"/morse-pi1-*.tar.xz.sha256
 tar -cJf "$dist/$name.tar.xz" -C "$ROOT" "$bin"
 if command -v sha256sum >/dev/null 2>&1; then
     (cd "$dist" && sha256sum "$name.tar.xz" > "$name.tar.xz.sha256")
