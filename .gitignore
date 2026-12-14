@@ -7,3 +7,12 @@ __pycache__/
 /golden/diff-*.png
 /golden/pi-*.png
 .envrc
+
+# BMAD: runtime and skill projections are installer-regenerable;
+# commit only _bmad/custom/** overrides and _bmad-output/** artifacts.
+/.agents/skills/
+/.opencode/commands/
+/_bmad/*
+!/_bmad/custom/
+!/_bmad/custom/**
+.memlog.md
