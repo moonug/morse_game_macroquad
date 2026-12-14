@@ -244,12 +244,7 @@ fn window_conf() -> Conf {
     let args = parse_args();
     let fullscreen = args.interactive && !config::env_flag("MORSE_WINDOWED");
     // Pi 1B FKMS rejects asynchronous flips, logging an error on every swap.
-    // MORSE_NO_VSYNC=1 (measurement escape hatch): swap_interval=0 keeps
-    // fullscreen but drops the vsync wait — on FKMS a vsynced swap costs
-    // ~2 vblank periods per frame (~26ms median next_frame, measured).
-    let vsync = fullscreen
-        && cfg!(all(target_os = "linux", target_arch = "arm"))
-        && !config::env_flag("MORSE_NO_VSYNC");
+    let vsync = fullscreen && cfg!(all(target_os = "linux", target_arch = "arm"));
     Conf {
         miniquad_conf: miniquad::conf::Conf {
             window_title: "Morse BBS".to_string(),
