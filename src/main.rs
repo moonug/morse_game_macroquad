@@ -14,6 +14,7 @@ use morse_pi1::morse;
 use morse_pi1::render::{sample_word, EggFrameKey, LicenseAnim, Renderer, SAMPLE_WPM};
 use morse_pi1::rhythm::Rhythm;
 use morse_pi1::scores::{HighScores, ScoreEntry};
+use morse_pi1::settings::Settings;
 use morse_pi1::signature;
 use morse_pi1::state::{GameState, State, TransmissionEntry};
 use morse_pi1::tape::PaperTape;
@@ -139,8 +140,9 @@ struct App {
     /// MORSE_CRT_FULL=1: force the full composite every frame (A/B and
     /// fallback for the incremental CRT path below).
     crt_full: bool,
-    /// MORSE_NO_CRT=1 (cached at startup; ignored by --screenshot-crt).
-    no_crt_env: bool,
+    /// Operator settings (the P screen), persisted in the data dir.
+    settings: Settings,
+    settings_path: std::path::PathBuf,
     /// MORSE_NO_CACHE=1 (cached at startup).
     no_cache_env: bool,
     /// MORSE_EGG_NO_CACHE=1 (cached at startup).
@@ -334,6 +336,13 @@ impl App {
         } else {
             HighScores::in_memory()
         };
+        // Operator settings (the P screen): file wins; MORSE_NO_CRT
+        // seeds the CRT row only when no file exists yet.
+        let settings_path = data_path("settings.json");
+        let mut settings = Settings::load(&settings_path);
+        if !settings_path.exists() && config::env_flag("MORSE_NO_CRT") {
+            settings.crt = false;
+        }
         // Audio starts a few frames in (see the main loop): on the Pi 1B's
         // single core the startup render burst starves the fresh ALSA thread
         // and quad-snd panics on the underrun.
@@ -406,6 +415,7 @@ impl App {
         }
         match args.screen.as_str() {
             "main" => {}
+            "settings" => state.current_state = State::Settings,
             "difficulty" => state.current_state = State::DifficultySelect,
             "shift_end" => {
                 state.current_state = State::ShiftEnd;
@@ -656,12 +666,12 @@ impl App {
                 None
             },
             press_state: None,
-            ether_on: true,
+            ether_on: settings.ether,
             // The golden/screenshot runs disable the ether like the
             // reference capture harness (radio.enable_ether = false,
             // rx_glow = 0), so the main goldens stay deterministic; the
             // phrase pool arrives with audio init in interactive runs.
-            ether: Ether::new(Vec::new(), get_time() as f64, args.interactive),
+            ether: Ether::new(Vec::new(), get_time() as f64, args.interactive && settings.ether),
             ether_key: String::new(),
             ether_prev: false,
             menu_sel_prev: usize::MAX,
@@ -675,7 +685,8 @@ impl App {
             // not flood the SD journal; the per-frame lines are opt-in.
             no_pace: config::env_flag("MORSE_NO_PACE"),
             crt_full: config::env_flag("MORSE_CRT_FULL"),
-            no_crt_env: config::env_flag("MORSE_NO_CRT"),
+            settings,
+            settings_path,
             no_cache_env: config::env_flag("MORSE_NO_CACHE"),
             egg_no_cache_env: config::env_flag("MORSE_EGG_NO_CACHE"),
             dump_cache: std::env::var_os("MORSE_DUMP_CACHE")
@@ -1044,6 +1055,9 @@ impl App {
             "high_scores" => self
                 .state
                 .change_state(State::HighScores, &mut self.rhythm, now),
+            "settings" => self
+                .state
+                .change_state(State::Settings, &mut self.rhythm, now),
             _ => {}
         }
     }
@@ -1251,6 +1265,9 @@ impl App {
                 State::MainMenu | State::DifficultySelect => {
                     self.state.move_menu_selection(direction);
                 }
+                State::Settings => {
+                    self.state.move_settings_selection(direction);
+                }
                 _ => {}
             }
         }
@@ -1259,6 +1276,9 @@ impl App {
             if state == State::DifficultySelect {
                 let direction = if is_key_pressed(KeyCode::Left) { -1 } else { 1 };
                 self.state.move_menu_selection(direction);
+            } else if state == State::Settings {
+                let row = self.state.settings_index;
+                self.toggle_setting(row, now);
             }
         }
         if is_key_pressed(KeyCode::Enter) || is_key_pressed(KeyCode::KpEnter) {
@@ -1284,6 +1304,10 @@ impl App {
                     self.controller
                         .replay_practice_sound(&self.state, 0.0, &mut effects);
                     self.effect_queue.extend(effects);
+                }
+                State::Settings => {
+                    let row = self.state.settings_index;
+                    self.toggle_setting(row, now);
                 }
                 _ => {}
             }
@@ -1337,6 +1361,18 @@ impl App {
                 .change_state(State::HighScores, &mut self.rhythm, now);
         }
         if is_key_pressed(KeyCode::B) && state == State::DifficultySelect {
+            self.last_input = now;
+            self.state
+                .change_state(State::MainMenu, &mut self.rhythm, now);
+        }
+        // Keyboard mirror of the paddle path (keying P in the menu):
+        // P opens Settings from the menu and closes it back.
+        if is_key_pressed(KeyCode::P) && state == State::MainMenu {
+            self.last_input = now;
+            self.state
+                .change_state(State::Settings, &mut self.rhythm, now);
+        }
+        if is_key_pressed(KeyCode::P) && state == State::Settings {
             self.last_input = now;
             self.state
                 .change_state(State::MainMenu, &mut self.rhythm, now);
@@ -1448,6 +1484,67 @@ impl App {
         }
     }
 
+    /// Settings screen toggle (rows match settings::ROW_LABELS):
+    /// applies immediately, persists, traces. ETHER goes through
+    /// toggle_ether so the AS prosign and this row share one truth;
+    /// the row renders the live ether_on, not the saved copy.
+    fn toggle_setting(&mut self, row: usize, now: f64) {
+        if row == 2 {
+            self.toggle_ether();
+            self.settings.ether = self.ether_on;
+        } else {
+            let on = self.settings.toggle(row);
+            match row {
+                0 => {
+                    if let Some(audio) = &self.audio {
+                        if on {
+                            audio.crt_on();
+                        } else {
+                            audio.crt_off();
+                        }
+                    }
+                }
+                1 => {
+                    if let Some(audio) = &self.audio {
+                        audio.set_sidetone_on(on);
+                        audio.set_key(self.key_down_since.is_some());
+                    }
+                }
+                3 => {
+                    if let Some(audio) = &self.audio {
+                        audio.set_music_on(on);
+                        if !on && self.egg.is_playing() {
+                            audio.egg_stop();
+                        }
+                    }
+                }
+                _ => {
+                    if let Some(audio) = &self.audio {
+                        audio.set_sound_on(on);
+                        if !on {
+                            audio.set_key(false);
+                            audio.stop_cw();
+                        }
+                    }
+                }
+            }
+        }
+        if let Err(error) = self.settings.save(&self.settings_path) {
+            eprintln!(
+                "settings save {}: {error}",
+                self.settings_path.display()
+            );
+        }
+        if self.trace {
+            eprintln!(
+                "trace: setting {}={} at {:.2}",
+                morse_pi1::settings::ROW_LABELS[row],
+                if self.settings.value(row) { "on" } else { "off" },
+                now
+            );
+        }
+    }
+
     /// Port of Main._toggle_ether (Radio.toggle_ether): the ether's
     /// enable flag flips, copying stops where it is (Main._cut_receptions)
     /// and a sounding transmission is cut.
@@ -1532,6 +1629,7 @@ impl App {
                     "S" => "start",
                     "R" => "practice",
                     "L" => "high_scores",
+                    "P" => "settings",
                     _ => "",
                 };
                 if !action.is_empty() {
@@ -1571,6 +1669,21 @@ impl App {
                 "-" => {
                     self.state.selected_difficulty_index = 2;
                     self.select_license(now);
+                }
+                p if p == "-..." || p == morse::SK => {
+                    self.state
+                        .change_state(State::MainMenu, &mut self.rhythm, now);
+                }
+                _ => {}
+            },
+            State::Settings => match pattern {
+                // Paddle nav (primary control): dot/dash move, AR applies,
+                // SK (or B) leaves — same semantics as the other screens.
+                "." => self.state.move_settings_selection(1),
+                "-" => self.state.move_settings_selection(-1),
+                p if p == ".-.-." => {
+                    let row = self.state.settings_index;
+                    self.toggle_setting(row, now);
                 }
                 p if p == "-..." || p == morse::SK => {
                     self.state
@@ -1871,6 +1984,9 @@ impl App {
             State::HighScores => {
                 self.renderer.draw_high_scores_static();
             }
+            State::Settings => {
+                self.renderer.draw_settings_static();
+            }
             // GameOver has no dynamic overlay: the QSL card is fixed per
             // entry, so the full draw is its own static layer.
             State::GameOver => self.renderer.draw_game_over(&self.state, &self.scores),
@@ -1949,8 +2065,8 @@ impl App {
         // picture.
         // MORSE_NO_CRT must not flatten a --screenshot-crt capture (warned
         // about at startup).
-        let no_crt_env = self.no_crt_env && !self.screenshot_crt;
-        let crt_on = (self.interactive || self.screenshot_crt) && self.crt.is_some() && !no_crt_env;
+        let crt_off = !self.settings.crt && !self.screenshot_crt;
+        let crt_on = (self.interactive || self.screenshot_crt) && self.crt.is_some() && !crt_off;
         // Fullscreen still needs to scale the logical canvas with the tube off.
         let compose = crt_on || self.fullscreen;
         // One ether snapshot for the whole frame: the frame key, the
@@ -2325,6 +2441,36 @@ impl App {
                                     .draw_high_scores_dynamic(&self.state, &self.scores);
                             }
                         }
+                        State::Settings => {
+                            let morse = format!("{}|{}", self.menu_decoded, self.menu_sequence);
+                            if self.region_changed("st.morse", &morse) {
+                                self.blit_cache_rect(
+                                    self.renderer.morse_row_rect(self.renderer.rows - 5),
+                                );
+                                self.renderer.draw_menu_morse(
+                                    self.renderer.rows - 5,
+                                    &self.menu_decoded,
+                                    &self.menu_sequence,
+                                );
+                            }
+                            let rows = format!(
+                                "{}:{}:{}:{}:{}:{}",
+                                self.settings.crt,
+                                self.settings.sidetone,
+                                self.ether_on,
+                                self.settings.music,
+                                self.settings.sound,
+                                self.state.settings_index
+                            );
+                            if self.region_changed("st.rows", &rows) {
+                                self.blit_cache_rect(self.renderer.settings_rect());
+                                self.renderer.draw_settings_dynamic(
+                                    &self.state,
+                                    &self.settings,
+                                    self.ether_on,
+                                );
+                            }
+                        }
                         State::NicknameInput => {
                             // The whole license card lives: cursor blink,
                             // typed callsign, renewal lines, signature.
@@ -2470,6 +2616,18 @@ impl App {
                         );
                         self.renderer
                             .draw_high_scores_dynamic(&self.state, &self.scores);
+                    }
+                    State::Settings => {
+                        self.renderer.draw_menu_morse(
+                            self.renderer.rows - 5,
+                            &self.menu_decoded,
+                            &self.menu_sequence,
+                        );
+                        self.renderer.draw_settings_dynamic(
+                            &self.state,
+                            &self.settings,
+                            self.ether_on,
+                        );
                     }
                     State::DifficultySelect => {
                         self.renderer.draw_menu_morse(
@@ -2702,6 +2860,9 @@ impl App {
                         .draw_practice(&self.state, &self.rhythm, get_time() as f64)
                 }
                 State::HighScores => self.renderer.draw_high_scores(&self.state, &self.scores),
+                State::Settings => self
+                    .renderer
+                    .draw_settings(&self.state, &self.settings, self.ether_on),
                 State::GameOver => self.renderer.draw_game_over(&self.state, &self.scores),
                 State::ShiftEnd => {
                     self.draw_shift_end();
@@ -2721,6 +2882,9 @@ impl App {
                 .renderer
                 .draw_difficulty_select(&self.state, &LicenseAnim::default()),
             "high_scores" => self.renderer.draw_high_scores(&self.state, &self.scores),
+            "settings" => self
+                .renderer
+                .draw_settings(&self.state, &self.settings, self.ether_on),
             "game_over" => self.renderer.draw_game_over(&self.state, &self.scores),
             "nickname" => self.renderer.draw_nickname_input(&self.state, &self.scores),
             "ready" => self.renderer.draw_ready(&self.state),
@@ -2833,6 +2997,10 @@ fn cache_fields(
             // changes ride the ether key in draw).
             Some(String::new())
         }
+        State::Settings => {
+            // Static-only: rows, values and selection are composite overlays.
+            Some(String::new())
+        }
         State::GameOver => {
             // The QSL card is fixed per entry; returning flips the verdict
             // text and must rebuild. The card bakes date+minute, so both
@@ -2846,6 +3014,7 @@ fn is_key_command_screen(state: State) -> bool {
     matches!(
         state,
         State::MainMenu | State::DifficultySelect | State::NicknameInput | State::HighScores
+            | State::Settings
     )
 }
 /// Port of Main._request_abort as a pure decision: returns the new armed
@@ -2952,6 +3121,12 @@ async fn main() {
                         app.audio_started = true;
                         app.audio = audio;
                         app.audio_init = None;
+                        if let Some(audio) = &app.audio {
+                            audio.set_sidetone_on(app.settings.sidetone);
+                            audio.set_music_on(app.settings.music);
+                            audio.set_sound_on(app.settings.sound);
+                            audio.set_ether(app.ether_on);
+                        }
                         // The station pool: from here the ether schedules
                         // transmissions (1-5s out, like Radio._ready).
                         app.ether.arm_phrases(phrases, get_time() as f64);

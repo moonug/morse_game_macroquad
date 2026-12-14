@@ -131,6 +131,16 @@ a p95 frame gate at 33.4ms is unachievable by construction (the
 period quantizes); judge by median tick gap (<=33.4ms) plus the
 share of 3-period frames on cache redraws.
 
+### Settings screen (P)
+
+Key `P` (.--.) in the main menu opens Settings (paddle is the
+primary control: `.`/`-` move, `.-.-.` applies, SK leaves; arrow
+keys + Enter mirror it). Rows: CRT TUBE, KEY SOUND (sidetone),
+ETHER (same flag as the AS prosign), MUSIC (egg fanfare), SOUND
+(master gate). Persisted to `~/.local/share/morse-pi1/settings.json`
+on every toggle; missing/corrupt file falls back to all-on, and
+`MORSE_NO_CRT=1` seeds CRT off only when no file exists yet.
+
 - `pi/morse-xorg-wait-for-drm.conf` — systemd drop-in for
   `morse-xorg.service` (the unit file itself stays untouched):
   `After`/`Wants` `dev-dri-card0.device` + `dev-dri-renderD128.device`.

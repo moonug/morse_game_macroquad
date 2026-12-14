@@ -309,7 +309,7 @@ fn quarantine(path: &Path) {
 /// Write to a unique sibling temp file, fsync, rename into place, then
 /// fsync the parent directory so a power cut on the Pi cannot lose the
 /// rename or follow a pre-planted symlink at the temp path.
-fn write_atomic(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+pub(crate) fn write_atomic(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
     use std::io::Write;
     use std::sync::atomic::{AtomicU64, Ordering};
     static TMP_COUNTER: AtomicU64 = AtomicU64::new(0);

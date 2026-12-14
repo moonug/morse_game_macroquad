@@ -1897,6 +1897,116 @@ impl Renderer {
         }
     }
 
+    pub fn draw_settings(
+        &self,
+        state: &GameState,
+        settings: &crate::settings::Settings,
+        ether_on: bool,
+    ) {
+        self.draw_settings_static();
+        self.draw_settings_dynamic(state, settings, ether_on);
+    }
+
+    /// Settings sheet (the P screen): same paper as the station log;
+    /// the rows themselves are the composite overlay (values + selection
+    /// change per toggle, never per frame).
+    pub fn draw_settings_static(&self) {
+        self.draw_static_frame();
+        self.draw_row(0, &self.border_top(), config::colors::BORDER);
+        self.draw_row(
+            1,
+            &self.fmt("SETTINGS - STATION PREFS"),
+            config::colors::TITLE,
+        );
+        self.draw_row(2, &self.sep_heavy(), config::colors::BORDER);
+        self.draw_row(
+            self.rows - 4,
+            &self.fmt(". / - ROW   .-.-. APPLY   SK MENU"),
+            config::colors::HINT,
+        );
+        self.draw_status_bar("", false);
+
+        let rect = self.settings_rect();
+        self.draw_paper(rect);
+        self.draw_coffee_ring(
+            vec2(
+                rect.x + rect.w - 0.13 * rect.w,
+                rect.y + rect.h - 0.2 * rect.h,
+            ),
+            rect.w.min(rect.h) * 0.085,
+        );
+        self.ink_text(
+            rect.x + 44.0,
+            rect.y + 26.0,
+            "SETTINGS",
+            (self.font_size as f32 * 1.5).round() as u16,
+            INK_RED,
+        );
+        self.draw_dog_ear(rect, 34.0);
+        self.draw_text_at(3, self.rows - 5, "MORSE INPUT:", config::colors::HINT);
+    }
+
+    /// The settings paper (shared by the static bake and the dynamic
+    /// restore blit, same geometry as the station-log sheet).
+    pub fn settings_rect(&self) -> Rect {
+        Rect::new(
+            self.offset_x + 3.0 * self.char_w,
+            self.offset_y + 3.0 * self.char_h + 6.0,
+            (self.cols - 6) as f32 * self.char_w,
+            (self.rows - 8) as f32 * self.char_h,
+        )
+    }
+
+    /// One row per setting: label left, ON/OFF right; the selected row
+    /// carries the blue ruling band. The ETHER row reads the live
+    /// `ether_on` (the AS prosign toggles the same flag).
+    pub fn draw_settings_dynamic(
+        &self,
+        state: &GameState,
+        settings: &crate::settings::Settings,
+        ether_on: bool,
+    ) {
+        let rect = self.settings_rect();
+        let small = self.font_size;
+        let advance = self.advance(small);
+        let left = rect.x + 44.0;
+        let value_x = rect.x + rect.w - 44.0 - 8.0 * advance;
+        let first_y = rect.y + 26.0 + 34.0 + self.char_h;
+        let step = 2.0 * self.char_h;
+        for row in 0..crate::settings::ROW_COUNT {
+            let y = first_y + row as f32 * step;
+            if state.settings_index == row {
+                draw_rectangle(
+                    rect.x + 10.0,
+                    y - self.char_h * 0.75,
+                    rect.w - 20.0,
+                    self.char_h * 1.5,
+                    rgba(alpha(INK_BLUE, 0.18)),
+                );
+            }
+            let on = if row == 2 {
+                ether_on
+            } else {
+                settings.value(row)
+            };
+            let ink = if on { INK } else { alpha(INK, 0.45) };
+            self.ink_text(
+                left,
+                y,
+                crate::settings::ROW_LABELS[row],
+                small,
+                ink,
+            );
+            self.ink_text(
+                value_x,
+                y,
+                if on { "ON" } else { "OFF" },
+                small,
+                if on { INK_GREEN } else { INK_RED },
+            );
+        }
+    }
+
     /// The blinking callsign cursor, drawn over the cached static layer
     /// (same layout math as draw_nickname_input).
     pub fn draw_nickname_cursor(&self, state: &GameState) {

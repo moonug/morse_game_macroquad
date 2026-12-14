@@ -383,6 +383,11 @@ pub struct Audio {
     /// loading a CW sound on the transition frame stalls the Pi for
     /// seconds (the audio thread is starved by the startup redraws).
     samples: Vec<Sound>,
+    /// Settings gates (the P screen): key sidetone, egg music, master
+    /// sound. Cells because most Audio methods take &self.
+    sidetone_on: std::cell::Cell<bool>,
+    music_on: std::cell::Cell<bool>,
+    sound_on: std::cell::Cell<bool>,
 }
 
 /// Every fixed sound AudioInit loads before station phrases.
@@ -527,6 +532,9 @@ impl AudioBuilder {
             practice_cw: self.practice_cw,
             qrt_sk: self.qrt_sk?,
             samples: self.samples,
+            sidetone_on: std::cell::Cell::new(true),
+            music_on: std::cell::Cell::new(true),
+            sound_on: std::cell::Cell::new(true),
         };
         Some(audio)
     }
@@ -729,6 +737,7 @@ impl AudioInit {
 
 impl Audio {
     pub fn crt_on(&self) {
+        if !self.audible() { return; }
         play_sound(
             &self.crt_on,
             PlaySoundParams {
@@ -739,6 +748,7 @@ impl Audio {
     }
 
     pub fn crt_off(&self) {
+        if !self.audible() { return; }
         play_sound(
             &self.crt_off,
             PlaySoundParams {
@@ -750,6 +760,7 @@ impl Audio {
 
     /// STAMP_DB in Radio.gd.
     pub fn stamp(&self) {
+        if !self.audible() { return; }
         play_sound(
             &self.stamp,
             PlaySoundParams {
@@ -761,6 +772,7 @@ impl Audio {
 
     /// The examiner signing the license (Radio.pen_sign, PEN_DB).
     pub fn pen_sign(&self) {
+        if !self.audible() { return; }
         play_sound(
             &self.pen,
             PlaySoundParams {
@@ -771,6 +783,7 @@ impl Audio {
     }
 
     pub fn paper_in(&self) {
+        if !self.audible() { return; }
         play_sound(
             &self.paper_in,
             PlaySoundParams {
@@ -782,6 +795,7 @@ impl Audio {
 
     /// Typewriter keyboard (Radio.key_click / carriage_return).
     pub fn key_click(&self) {
+        if !self.audible() { return; }
         play_sound(
             &self.key_click,
             PlaySoundParams {
@@ -792,6 +806,7 @@ impl Audio {
     }
 
     pub fn carriage_return(&self) {
+        if !self.audible() { return; }
         play_sound(
             &self.carriage,
             PlaySoundParams {
@@ -803,6 +818,7 @@ impl Audio {
 
     /// Play a license-class sample word after `delay` (Radio.play_cw).
     pub fn play_sample(&mut self, index: usize, delay: f64, now: f64) {
+        if !self.audible() { return; }
         if let Some(sound) = self.samples.get(index) {
             self.pending_cw.push((now + delay, sound.clone()));
         }
@@ -815,6 +831,7 @@ impl Audio {
     }
 
     fn play_cw(&mut self, sound: Sound) {
+        if !self.audible() { return; }
         // Cached sounds outlive playback: dropping the preceding handle
         // alone no longer stops it, including a replay of the same letter.
         self.stop_cw();
@@ -830,6 +847,7 @@ impl Audio {
 
     /// EGG_DB in Radio.gd.
     pub fn egg_start(&self) {
+        if !self.audible() || !self.music_on.get() { return; }
         play_sound(
             &self.egg_music,
             PlaySoundParams {
@@ -843,11 +861,31 @@ impl Audio {
         stop_sound(&self.egg_music);
     }
 
+    /// Settings gates (the P screen). `sound_on` is the master gate
+    /// checked by every play path below.
+    pub fn set_sidetone_on(&self, on: bool) {
+        self.sidetone_on.set(on);
+    }
+
+    pub fn set_music_on(&self, on: bool) {
+        self.music_on.set(on);
+    }
+
+    pub fn set_sound_on(&self, on: bool) {
+        self.sound_on.set(on);
+    }
+
+    fn audible(&self) -> bool {
+        self.sound_on.get()
+    }
+
     pub fn set_key(&self, down: bool) {
-        set_sound_volume(&self.sidetone, if down { db(-8.0) } else { 0.0 });
+        let audible = down && self.sidetone_on.get() && self.audible();
+        set_sound_volume(&self.sidetone, if audible { db(-8.0) } else { 0.0 });
     }
 
     pub fn set_ether(&self, on: bool) {
+        let on = on && self.audible();
         set_sound_volume(&self.hiss, if on { db(-20.0) } else { 0.0 });
     }
 
@@ -856,10 +894,12 @@ impl Audio {
     /// dB value analytically; App::tick calls this every frame, making
     /// the tick authoritative over the one-shot set_ether above.
     pub fn set_hiss_volume(&self, volume_db: f64) {
-        set_sound_volume(&self.hiss, db(volume_db));
+        let volume = if self.audible() { db(volume_db) } else { 0.0 };
+        set_sound_volume(&self.hiss, volume);
     }
 
     pub async fn apply(&mut self, effects: &[Effect], now: f64) {
+        if !self.audible() { return; }
         for effect in effects {
             match effect {
                 Effect::TapeIn => play_sound(

@@ -12,6 +12,7 @@ pub mod render;
 pub mod rhythm;
 pub mod rng;
 pub mod scores;
+pub mod settings;
 pub mod signature;
 pub mod state;
 pub mod tape;

@@ -14,6 +14,7 @@ pub enum State {
     GameOver,
     HighScores,
     ShiftEnd,
+    Settings,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -102,6 +103,7 @@ pub struct GameState {
     pub difficulty_options: Vec<MenuOption>,
     pub selected_menu_index: usize,
     pub selected_difficulty_index: usize,
+    pub settings_index: usize,
     pub nickname_input: String,
     pub cursor_visible: bool,
     pub cursor_timer: f64,
@@ -166,6 +168,7 @@ impl GameState {
             difficulty_options: Vec::new(),
             selected_menu_index: 0,
             selected_difficulty_index: 0,
+            settings_index: 0,
             nickname_input: String::new(),
             cursor_visible: true,
             cursor_timer: 0.0,
@@ -264,6 +267,13 @@ impl GameState {
                 self.difficulty_options.len(),
             );
         }
+    }
+
+    /// Settings rows (see settings::ROW_LABELS): dot/dash paddle nav and
+    /// arrow keys both land here.
+    pub fn move_settings_selection(&mut self, direction: isize) {
+        self.settings_index =
+            wrap_index(self.settings_index, direction, crate::settings::ROW_COUNT);
     }
 
     pub fn selected_menu_action(&self) -> &'static str {
