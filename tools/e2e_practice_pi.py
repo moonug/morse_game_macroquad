@@ -24,7 +24,6 @@ Exits 0 on pass, 1 on failure (preflight errors are explicit, never a hang).
 
 import argparse
 import base64
-import getpass
 import os
 import re
 import select
@@ -93,7 +92,7 @@ def run(cmd, timeout, what):
 
 class Pi:
     def __init__(self, host, user):
-        self.target = f"{user}@{host}"
+        self.target = f"{user}@{host}" if user else host
 
     def ssh(self, cmd, check=True, timeout=90):
         # The Pi 1B's sshd can take tens of seconds to answer while the
@@ -192,9 +191,7 @@ class Keyer:
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--host", default=os.environ.get("MORSE_PI_HOST"))
-    parser.add_argument("--user",
-                        default=os.environ.get("MORSE_PI_USER",
-                                               getpass.getuser()))
+    parser.add_argument("--user", default=os.environ.get("MORSE_PI_USER"))
     parser.add_argument("--artifacts", default="target/e2e-practice")
     args = parser.parse_args()
     if not args.host:

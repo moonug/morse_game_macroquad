@@ -24,7 +24,6 @@ Runs are kept short (~45s) with cooldowns; a lost Pi aborts the profile
 (story-6b Pi-safety rule).
 """
 
-import getpass
 import os
 import re
 import statistics
@@ -32,8 +31,8 @@ import subprocess
 import sys
 import time
 
-PI = "%s@%s" % (os.environ.get("MORSE_PI_USER", getpass.getuser()),
-                os.environ.get("MORSE_PI_HOST", ""))
+PI = "%s@%s" % (os.environ["MORSE_PI_USER"], os.environ["MORSE_PI_HOST"]) \
+    if "MORSE_PI_USER" in os.environ else os.environ.get("MORSE_PI_HOST", "")
 GAME = "/tmp/morse-pi1"
 LOG = "/tmp/morse-egg-profile.log"
 

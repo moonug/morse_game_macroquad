@@ -6,3 +6,4 @@
 __pycache__/
 /golden/diff-*.png
 /golden/pi-*.png
+.envrc

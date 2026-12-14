@@ -36,7 +36,6 @@ Exits 0 when the capture run completed, 1 on infrastructure failure.
 
 import argparse
 import base64
-import getpass
 import gzip
 import os
 import re
@@ -302,7 +301,7 @@ def run(cmd, timeout, what):
 
 class Pi:
     def __init__(self, host, user):
-        self.target = f"{user}@{host}"
+        self.target = f"{user}@{host}" if user else host
 
     def ssh(self, cmd, check=True, timeout=30):
         argv = ["ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=10",
@@ -491,9 +490,7 @@ def grab(pi, artifacts, events, prefix, count, timeout, what):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--host", default=os.environ.get("MORSE_PI_HOST"))
-    parser.add_argument("--user",
-                        default=os.environ.get("MORSE_PI_USER",
-                                               getpass.getuser()))
+    parser.add_argument("--user", default=os.environ.get("MORSE_PI_USER"))
     parser.add_argument("--artifacts", default="target/e2e-crt")
     parser.add_argument("--scenario", action="append",
                         choices=["poweron", "idle", "stamp", "signature",
