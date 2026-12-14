@@ -8,11 +8,11 @@ START -> stamp -> callsign -> Ready -> key check -> Playing with a
 few keyed letters. The game exits by itself at --seconds; frames
 land in target/demo-frames/.
 
-Encode afterwards (the Mac window backing store resizes a few
-frames in — 1280x720 early frames, then 1269x1363 with the picture
-in the top ~740px — hence -start_number 15 + the crop):
-  ffmpeg -y -start_number 15 -framerate 30 -i target/demo-frames/f%05d.png -filter_complex "[0:v]crop=1268:740:0:0,fps=12,scale=854:-1:flags=lanczos,split[x][y];[x]palettegen=stats_mode=diff[p];[y][p]paletteuse=dither=none" docs/demo.gif
-  ffmpeg -y -start_number 15 -framerate 30 -i target/demo-frames/f%05d.png -vf "crop=1268:740:0:0,fps=15,scale=960:-1:flags=lanczos" -c:v libx264 -crf 23 -pix_fmt yuv420p docs/demo.mp4
+Encode afterwards (verify the frames are all 1280x720 first —
+the macOS window backing store occasionally resizes a few frames
+in, which needs a crop + -start_number past the resize):
+  ffmpeg -y -framerate 30 -i target/demo-frames/f%05d.png -filter_complex "[0:v]fps=12,scale=960:-1:flags=lanczos,split[x][y];[x]palettegen=stats_mode=diff[p];[y][p]paletteuse=dither=bayer:bayer_scale=5" docs/demo.gif
+  ffmpeg -y -framerate 30 -i target/demo-frames/f%05d.png -vf "fps=15,scale=960:-1:flags=lanczos" -c:v libx264 -crf 23 -pix_fmt yuv420p docs/demo.mp4
 """
 
 import base64
