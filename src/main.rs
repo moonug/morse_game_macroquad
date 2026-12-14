@@ -3014,7 +3014,7 @@ async fn main() {
 /// No-op outside systemd (NOTIFY_SOCKET unset) and off Linux.
 #[cfg(target_os = "linux")]
 fn watchdog_pet() {
-    use std::os::linux::net::SocketAddrExt;
+    use std::os::fd::AsRawFd;
     use std::os::unix::net::UnixDatagram;
     use std::sync::{Mutex, OnceLock};
     static STATE: OnceLock<Mutex<(Option<UnixDatagram>, Instant)>> = OnceLock::new();
@@ -3037,15 +3037,37 @@ fn watchdog_pet() {
     let Some(sock) = guard.0.as_ref() else {
         return;
     };
+    // NOTIFY_SOCKET is a pathname or an abstract socket ('@' prefix);
+    // std's send_to takes filesystem paths only, so address both forms
+    // with a raw sendto.
     let addr = addr.to_string_lossy();
-    let _ = if let Some(name) = addr.strip_prefix('@') {
-        match SocketAddrExt::from_abstract_name(name.as_bytes()) {
-            Ok(abstract_addr) => sock.send_to(b"WATCHDOG=1\n", &abstract_addr),
-            Err(_) => Ok(0),
+    let mut sockaddr: libc::sockaddr_un = unsafe { std::mem::zeroed() };
+    sockaddr.sun_family = libc::AF_UNIX as _;
+    let path_offset = unsafe { &raw const sockaddr.sun_path as usize - &raw const sockaddr as usize };
+    let name: &[u8] = match addr.strip_prefix('@') {
+        Some(abstract_name) => {
+            sockaddr.sun_path[0] = 0;
+            abstract_name.as_bytes()
         }
-    } else {
-        sock.send_to(b"WATCHDOG=1\n", addr.as_ref())
+        None => addr.as_bytes(),
     };
+    let reserved = if addr.starts_with('@') { 1 } else { 0 };
+    if reserved + name.len() >= sockaddr.sun_path.len() {
+        return;
+    }
+    sockaddr.sun_path[reserved..reserved + name.len()].copy_from_slice(name);
+    let len = (path_offset + reserved + name.len()) as libc::socklen_t;
+    let msg = b"WATCHDOG=1\n";
+    unsafe {
+        libc::sendto(
+            sock.as_raw_fd(),
+            msg.as_ptr().cast(),
+            msg.len(),
+            0,
+            &raw const sockaddr as *const libc::sockaddr,
+            len,
+        );
+    }
 }
 
 #[cfg(not(target_os = "linux"))]
