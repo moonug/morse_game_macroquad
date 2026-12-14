@@ -2990,6 +2990,7 @@ async fn main() {
             }
             std::process::exit(0);
         }
+        watchdog_pet();
         if app.deep_trace {
             // Includes submission, buffer swap and event handling, not just GPU time.
             let nf = Instant::now();
@@ -3006,6 +3007,49 @@ async fn main() {
         }
     }
 }
+
+/// systemd watchdog heartbeat (pi/morse-game.service WatchdogSec=20):
+/// pet every 5s of frame-loop progress so a hung (not crashed) game
+/// gets SIGABRT + Restart=on-failure instead of a lit-but-dead screen.
+/// No-op outside systemd (NOTIFY_SOCKET unset) and off Linux.
+#[cfg(target_os = "linux")]
+fn watchdog_pet() {
+    use std::os::linux::net::SocketAddrExt;
+    use std::os::unix::net::UnixDatagram;
+    use std::sync::{Mutex, OnceLock};
+    static STATE: OnceLock<Mutex<(Option<UnixDatagram>, Instant)>> = OnceLock::new();
+    let state = STATE.get_or_init(|| {
+        Mutex::new((None, Instant::now() - Duration::from_secs(5)))
+    });
+    let Ok(mut guard) = state.lock() else {
+        return;
+    };
+    if guard.1.elapsed() < Duration::from_secs(5) {
+        return;
+    }
+    guard.1 = Instant::now();
+    let Some(addr) = std::env::var_os("NOTIFY_SOCKET") else {
+        return;
+    };
+    if guard.0.is_none() {
+        guard.0 = UnixDatagram::unbound().ok();
+    }
+    let Some(sock) = guard.0.as_ref() else {
+        return;
+    };
+    let addr = addr.to_string_lossy();
+    let _ = if let Some(name) = addr.strip_prefix('@') {
+        match SocketAddrExt::from_abstract_name(name.as_bytes()) {
+            Ok(abstract_addr) => sock.send_to(b"WATCHDOG=1\n", &abstract_addr),
+            Err(_) => Ok(0),
+        }
+    } else {
+        sock.send_to(b"WATCHDOG=1\n", addr.as_ref())
+    };
+}
+
+#[cfg(not(target_os = "linux"))]
+fn watchdog_pet() {}
 
 #[cfg(test)]
 mod tests {

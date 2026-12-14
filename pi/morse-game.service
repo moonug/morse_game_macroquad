@@ -32,6 +32,10 @@ ExecStartPre=/bin/sh -c 'until DISPLAY=:0 xset q >/dev/null 2>&1 && aplay -l 2>/
 ExecStart=/home/moonug/morse-pi1/morse-pi1
 Restart=on-failure
 RestartSec=3
+# The game pets every 5s of frame-loop progress (main.rs watchdog_pet);
+# a hung-but-not-crashed game (the observed 72-min frozen frame) gets
+# SIGABRT after 20s and Restart=on-failure brings the kiosk back.
+WatchdogSec=20
 # Headroom for the ExecStartPre poll on a slow Pi 1B boot (X GLX
 # init plus the sound card can eat most of ~4min with cold caches).
 TimeoutStartSec=600
