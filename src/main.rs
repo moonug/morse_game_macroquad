@@ -1813,8 +1813,16 @@ impl App {
     /// Returns None for the always-dynamic screens.
     fn cache_key(&self) -> Option<String> {
         let state = self.state.current_state;
+        // ShiftEnd freezes the Playing screen (Godot: "over the frozen
+        // game screen"): it reuses the Playing static layer, key included,
+        // so the transition does not rebake.
+        let key_state = if state == State::ShiftEnd {
+            State::Playing
+        } else {
+            state
+        };
         let fields = cache_fields(
-            state,
+            key_state,
             &self.state,
             self.bridge_online(),
             &self.renderer.local_date_text(),
@@ -1822,7 +1830,7 @@ impl App {
         )?;
         Some(format!(
             "{:?}:{}x{}:{}",
-            state, self.renderer.width as i32, self.renderer.height as i32, fields
+            key_state, self.renderer.width as i32, self.renderer.height as i32, fields
         ))
     }
 
@@ -1866,7 +1874,9 @@ impl App {
             // GameOver has no dynamic overlay: the QSL card is fixed per
             // entry, so the full draw is its own static layer.
             State::GameOver => self.renderer.draw_game_over(&self.state, &self.scores),
-            State::ShiftEnd => self.draw_scene(),
+            // Frozen Playing screen; the count-up card is composited per
+            // frame in draw() (see the ShiftEnd arm there).
+            State::ShiftEnd => self.renderer.draw_playing_static(&self.state),
         }
         set_default_camera();
         if self.trace {
@@ -1943,6 +1953,11 @@ impl App {
         let crt_on = (self.interactive || self.screenshot_crt) && self.crt.is_some() && !no_crt_env;
         // Fullscreen still needs to scale the logical canvas with the tube off.
         let compose = crt_on || self.fullscreen;
+        // One ether snapshot for the whole frame: the frame key, the
+        // paper bake and the monitor draw all read it (previously each
+        // recomputed stations/lines — 3x per menu frame).
+        let ether_now = get_time() as f64;
+        let ether_frame = self.ether.frame(ether_now);
         // The stamp face renders into its own target with a camera switch;
         // do it before the CRT camera is set (first stamp frame only).
         if self.state.current_state == State::DifficultySelect && self.stamp_start >= 0.0 {
@@ -1970,7 +1985,8 @@ impl App {
         let now = get_time() as f64;
         let ether_paper_baked = self.first_scene_drawn
             && self.state.current_state == State::MainMenu
-            && self.renderer.ensure_ether_paper(&self.ether, now);
+            && self.renderer
+                .ensure_ether_paper(&self.ether, &ether_frame, now);
         if (ether_base_baked || ether_paper_baked) && self.deep_trace {
             eprintln!("trace: ether base baked {ether_base_baked} paper baked {ether_paper_baked}");
         }
@@ -2074,10 +2090,12 @@ impl App {
                 // frame to clear the previous picture.
                 let now = get_time() as f64;
                 let tx = self.key_down_since.is_some();
-                let rx = self.ether.rx_active(now);
+                let rx = ether_frame.rx_active();
                 let mut ether_key = format!("{tx}:{rx}:");
                 match self.state.current_state {
-                    State::MainMenu => ether_key.push_str(&self.ether.menu_frame_key(now)),
+                    State::MainMenu => {
+                        ether_key.push_str(&self.ether.menu_frame_key(&ether_frame, now))
+                    }
                     // The records table rides the composite trigger: one
                     // redraw per TAB.
                     State::HighScores => {
@@ -2114,7 +2132,11 @@ impl App {
                 self.clock_min_prev = clock_min;
                 let dynamic = matches!(
                     self.state.current_state,
-                    State::Playing | State::NicknameInput | State::Practice | State::Ready
+                    State::Playing
+                        | State::NicknameInput
+                        | State::Practice
+                        | State::Ready
+                        | State::ShiftEnd
                 ) || morse_active
                     || (self.state.current_state == State::DifficultySelect
                         && self.license_animating(now))
@@ -2144,7 +2166,7 @@ impl App {
                 if compose && !self.crt_full && !self.composite_dirty {
                     let now = get_time() as f64;
                     let tx = self.key_down_since.is_some();
-                    let rx = self.ether.rx_active(now);
+                    let rx = ether_frame.rx_active();
                     self.set_crt_camera_keep();
                     if self.deep_trace {
                         eprintln!("trace: inc composite enter");
@@ -2254,7 +2276,8 @@ impl App {
                         }
                         State::MainMenu => {
                             self.blit_cache_rect(self.renderer.ether_region_rect());
-                            self.renderer.draw_ether_monitor(&self.ether, now);
+                            self.renderer
+                                .draw_ether_monitor(&self.ether, &ether_frame, now);
                             if self.region_changed(
                                 "mm.morse",
                                 &format!("{}|{}", self.menu_decoded, self.menu_sequence),
@@ -2428,6 +2451,7 @@ impl App {
                         let started = Instant::now();
                         self.renderer.draw_menu_dynamic(
                             &self.ether,
+                            &ether_frame,
                             tx,
                             &self.menu_decoded,
                             &self.menu_sequence,
@@ -2455,6 +2479,13 @@ impl App {
                         );
                         let anim = self.license_anim(now);
                         self.renderer.draw_difficulty_dynamic(&self.state, &anim);
+                    }
+                    // Frozen Playing static (cached) + the count-up card;
+                    // the full composite above replays this every frame
+                    // because `dynamic` includes ShiftEnd.
+                    State::ShiftEnd => {
+                        let elapsed = (get_time() - self.state.shift_end_time).max(0.0);
+                        self.renderer.draw_shift_end_overlay(&self.state, elapsed);
                     }
                     _ => {}
                 }
@@ -2712,6 +2743,7 @@ fn cache_fields(
     minute: &str,
 ) -> Option<String> {
     match state {
+        // ShiftEnd is keyed as Playing by cache_key (frozen screen).
         State::ShiftEnd => None,
         State::Playing => {
             // Static-only fields: the panel values, the word and the log

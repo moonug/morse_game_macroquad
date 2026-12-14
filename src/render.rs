@@ -2,7 +2,7 @@ use crate::atlas::{GlyphAtlas, SizeAtlas};
 use crate::config::{self, Rgba};
 use crate::controller::GameController;
 use crate::egg::{self, EasterEgg};
-use crate::ether::{Ether, PASSBAND, TAPE_LINES};
+use crate::ether::{Ether, EtherFrame, PASSBAND, TAPE_LINES};
 use crate::morse;
 use crate::rhythm::Rhythm;
 use crate::scores::{self, HighScores};
@@ -518,7 +518,8 @@ impl Renderer {
         menu_sequence: &str,
     ) {
         self.draw_main_menu_static(scores, key_online);
-        self.draw_menu_dynamic(ether, false, menu_decoded, menu_sequence);
+        let frame = ether.frame(macroquad::time::get_time() as f64);
+        self.draw_menu_dynamic(ether, &frame, false, menu_decoded, menu_sequence);
         self.draw_menu_selection(state);
     }
 
@@ -571,14 +572,15 @@ impl Renderer {
     pub fn draw_menu_dynamic(
         &self,
         ether: &Ether,
+        frame: &EtherFrame,
         tx: bool,
         menu_decoded: &str,
         menu_sequence: &str,
     ) {
         let now = macroquad::time::get_time() as f64;
-        self.draw_ether_monitor(ether, now);
+        self.draw_ether_monitor(ether, frame, now);
         self.draw_menu_morse(24, menu_decoded, menu_sequence);
-        self.draw_status_leds(tx, ether.rx_active(now));
+        self.draw_status_leds(tx, frame.rx_active());
     }
 
     /// Port of Main._draw_menu_morse: the decoded letters so far and the
@@ -746,6 +748,13 @@ impl Renderer {
 
     pub fn draw_shift_end(&self, state: &GameState, words: &WordGenerator, t: f64) {
         self.draw_playing(state, words);
+        self.draw_shift_end_overlay(state, t);
+    }
+
+    /// The count-up card over the (frozen) playing screen: the interactive
+    /// path bakes draw_playing_static into the cache and composites only
+    /// this overlay per frame (see main.rs draw).
+    pub fn draw_shift_end_overlay(&self, state: &GameState, t: f64) {
         draw_rectangle(
             0.0,
             0.0,
@@ -4586,14 +4595,14 @@ impl Renderer {
     /// to redraw at the keying-driven composite rate on the Pi 1B — while
     /// a bake happens only when a new character lands (a few per second
     /// at station WPM). Returns true when it (re)baked.
-    pub fn ensure_ether_paper(&self, ether: &Ether, now: f64) -> bool {
+    pub fn ensure_ether_paper(&self, ether: &Ether, frame: &EtherFrame, now: f64) -> bool {
         if !self.ether_panel_cached {
             return false;
         }
         let region = self.ether_monitor_rect();
         let (_, _, _, paper, roller) = self.ether_panel_geom(region);
         let exposed_height = roller.y - paper.y;
-        let lines = ether.ether_lines(now);
+        let lines = &frame.lines;
         let blink = lines.iter().any(|line| line.receiving) && (now * 1000.0) as i64 % 1000 < 500;
         let texts = lines
             .iter()
@@ -4625,7 +4634,7 @@ impl Renderer {
         });
         clear_background(rgba(CARD_PAPER));
         self.draw_tiled_texture(&self.paper_grain, paper);
-        self.draw_ether_paper(ether, now);
+        self.draw_ether_paper(ether.enabled, frame, now);
         set_default_camera();
         true
     }
@@ -4818,7 +4827,7 @@ impl Renderer {
     /// base, then everything that moves — the passband and station marks
     /// around the drifting pointer, the S-meter needle, the RX lamp, the
     /// mute key label and the teleprinter's copied lines.
-    pub fn draw_ether_monitor(&self, ether: &Ether, now: f64) {
+    pub fn draw_ether_monitor(&self, ether: &Ether, frame: &EtherFrame, now: f64) {
         let region = self.ether_monitor_rect();
         let (panel, dial, meter, paper, roller) = self.ether_panel_geom(region);
         let on = ether.enabled;
@@ -4860,7 +4869,7 @@ impl Renderer {
             );
             // Each station on the air: a mark at its pitch, bright while
             // its key is down.
-            for (place, down) in ether.stations_on_dial(now) {
+            for &(place, down) in &frame.stations {
                 let mx = px + scale_w * PASSBAND as f32 * (place - 0.5);
                 if down {
                     draw_rectangle(
@@ -4954,7 +4963,7 @@ impl Renderer {
         // The copied traffic, line by line (Main._ether_lines): blit the
         // baked paper, or draw it directly on the flat golden path.
         if !self.ether_panel_cached {
-            self.draw_ether_paper(ether, now);
+            self.draw_ether_paper(ether.enabled, frame, now);
         } else {
             draw_texture_ex(
                 &self.ether_paper_rt.texture,
@@ -4975,14 +4984,14 @@ impl Renderer {
     /// blinking cursor and the finished lines' sources. Drawn at absolute
     /// scene coords (directly on the flat path, under the bake camera
     /// otherwise).
-    fn draw_ether_paper(&self, ether: &Ether, now: f64) {
+    fn draw_ether_paper(&self, enabled: bool, frame: &EtherFrame, now: f64) {
         let region = self.ether_monitor_rect();
         let (_, _, _, paper, _) = self.ether_panel_geom(region);
         let small = self.font_size - 4;
         let advance = self.advance(small);
         let line_h = paper.h / TAPE_LINES as f32;
         let pl = paper.x + 10.0;
-        if !ether.enabled {
+        if !enabled {
             self.ink_text(
                 pl,
                 paper.y + line_h * 0.55,
@@ -4994,7 +5003,7 @@ impl Renderer {
         }
         let max_chars = ((paper.x + paper.w - pl - 6.0 * advance) / advance) as i32 - 1;
         let blink = (now * 1000.0) as i64 % 1000 < 500;
-        let lines = ether.ether_lines(now);
+        let lines = &frame.lines;
         for (i, line) in lines.iter().enumerate() {
             let y = paper.y + 2.0 + (line_h - 2.0) * (i as f32 + 0.45);
             if y > paper.y + paper.h - 4.0 {

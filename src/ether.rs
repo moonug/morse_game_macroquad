@@ -122,6 +122,21 @@ pub struct Reception {
     pub scale_pos: f64,
 }
 
+/// Per-frame snapshot of the dial/paper inputs, computed once in
+/// App::draw and shared by the frame key, the paper bake and the
+/// monitor draw (previously each recomputed stations and lines —
+/// three allocations sets per menu frame on the Pi).
+pub struct EtherFrame {
+    pub stations: Vec<(f32, bool)>,
+    pub lines: Vec<EtherLine<'static>>,
+}
+
+impl EtherFrame {
+    pub fn rx_active(&self) -> bool {
+        self.stations.iter().any(|&(_, down)| down)
+    }
+}
+
 /// One line of copied traffic for the paper (Main._ether_lines items).
 pub struct EtherLine<'a> {
     pub year: &'a str,
@@ -406,9 +421,17 @@ impl Ether {
         self.stations_on_dial(now).iter().any(|&(_, down)| down)
     }
 
+    /// The dial stations and paper lines for one frame (see EtherFrame).
+    pub fn frame(&self, now: f64) -> EtherFrame {
+        EtherFrame {
+            stations: self.stations_on_dial(now),
+            lines: self.ether_lines(now),
+        }
+    }
+
     /// Lines on the paper, oldest first (Main._ether_lines): the text
     /// copied so far per reception, only as many as there are rows for.
-    pub fn ether_lines(&self, now: f64) -> Vec<EtherLine<'_>> {
+    pub fn ether_lines(&self, now: f64) -> Vec<EtherLine<'static>> {
         let mut out = Vec::new();
         for rx in &self.receptions {
             let elapsed = match rx.cut {
@@ -440,15 +463,17 @@ impl Ether {
 
     /// Identity of the menu's dynamic picture this frame (Main._dynamic_key
     /// MAIN_MENU branch): the composite only redraws when it changes.
-    pub fn menu_frame_key(&self, now: f64) -> String {
-        let lines = self.ether_lines(now);
+    /// Reads the per-frame snapshot (see EtherFrame) instead of
+    /// recomputing stations and lines.
+    pub fn menu_frame_key(&self, frame: &EtherFrame, now: f64) -> String {
+        let lines = &frame.lines;
         let receiving = lines.iter().any(|l| l.receiving);
         let blink = receiving && (now * 1000.0) as i64 % 1000 < 500;
         let dial = format!("{:.0}", self.dial_pos * 200.0);
         let meter = format!("{:.0}", self.s_meter * 4.0);
         let glow = format!("{:.0}", self.glow * 30.0);
-        let marks = self
-            .stations_on_dial(now)
+        let marks = frame
+            .stations
             .iter()
             .map(|&(place, down)| format!("{place}:{down}"))
             .collect::<Vec<_>>()
