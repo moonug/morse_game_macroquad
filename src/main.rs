@@ -2570,9 +2570,17 @@ impl App {
     fn present_scene(&mut self, texture: &Texture2D, crt_on: bool) {
         let started = Instant::now();
         if self.deep_trace {
-            // Drain the scene pass at its natural end (the camera switch
-            // below flushes it anyway): seg crtpass = scene GPU time.
-            self.deep_sync();
+            // Split probe at the scene pass's natural end (the camera
+            // switch below flushes it anyway): submit = CPU submission
+            // of the pass, exec = GPU drain (incl. FBO resolve).
+            let t_submit = Instant::now();
+            self.deep_flush();
+            let submit = t_submit.elapsed();
+            eprintln!("trace: seg crtpass submit took {:?}", submit);
+            unsafe {
+                miniquad::native::gl::glFinish();
+            }
+            eprintln!("trace: seg crtpass exec took {:?}", started.elapsed() - submit);
             eprintln!("trace: seg crtpass took {:?}", started.elapsed());
         }
         let present_started = Instant::now();
@@ -2613,9 +2621,16 @@ impl App {
     /// so per-segment timers measure execution, not just submission.
     /// Only called under deep_trace (MORSE_TRACE=2 profiling runs).
     fn deep_sync(&self) {
+        self.deep_flush();
+        unsafe {
+            miniquad::native::gl::glFinish();
+        }
+    }
+
+    /// Submit queued passes without draining (split-probe half).
+    fn deep_flush(&self) {
         unsafe {
             get_internal_gl().flush();
-            miniquad::native::gl::glFinish();
             // GL_RENDERER (0x1F01): vc4 hardware vs llvmpipe matters for
             // every perf claim on the Pi; print once, after first swap.
             static PRINTED: std::sync::Once = std::sync::Once::new();
