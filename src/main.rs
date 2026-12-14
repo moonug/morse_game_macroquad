@@ -2859,6 +2859,9 @@ async fn main() {
     let args = parse_args();
     let mut app = App::new(args).await;
     loop {
+        // Pet at iteration entry too: cold-start frames (warmup, first
+        // cache redraws) can take most of the watchdog window alone.
+        watchdog_pet();
         let frame_start = Instant::now();
         app.resize_if_needed();
         app.stats.record(get_frame_time() as f64);
@@ -3008,7 +3011,7 @@ async fn main() {
     }
 }
 
-/// systemd watchdog heartbeat (pi/morse-game.service WatchdogSec=20):
+/// systemd watchdog heartbeat (pi/morse-game.service WatchdogSec=30):
 /// pet every 5s of frame-loop progress so a hung (not crashed) game
 /// gets SIGABRT + Restart=on-failure instead of a lit-but-dead screen.
 /// No-op outside systemd (NOTIFY_SOCKET unset) and off Linux.

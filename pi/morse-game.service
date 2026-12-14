@@ -34,8 +34,10 @@ Restart=on-failure
 RestartSec=3
 # The game pets every 5s of frame-loop progress (main.rs watchdog_pet);
 # a hung-but-not-crashed game (the observed 72-min frozen frame) gets
-# SIGABRT after 20s and Restart=on-failure brings the kiosk back.
-WatchdogSec=20
+# SIGABRT after 30s and Restart=on-failure brings the kiosk back.
+# 30s (not 20s) leaves headroom for cold-start frames on the Pi 1B,
+# whose first warmup/cache frames can eat most of 20s alone.
+WatchdogSec=30
 # Headroom for the ExecStartPre poll on a slow Pi 1B boot (X GLX
 # init plus the sound card can eat most of ~4min with cold caches).
 TimeoutStartSec=600
