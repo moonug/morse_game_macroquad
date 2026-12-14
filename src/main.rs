@@ -37,6 +37,9 @@ struct Args {
     /// Screenshot only: pin the tape mechanism's clock (reel angles,
     /// speckle scroll) to the reference capture's tick (--tape-phase).
     tape_phase: Option<f64>,
+    /// Interactive only: dump presented frames as PNGs into this dir
+    /// (demo GIF/MP4 capture; see tools/record_demo.py).
+    record_frames: Option<String>,
 }
 
 struct App {
@@ -163,6 +166,9 @@ struct App {
     /// once, when Practice is on screen past the mark (composite diffing).
     dump_crt: Option<String>,
     dump_crt_at: f64,
+    /// --record-frames dir (demo capture); None off. record_count names frames.
+    record_frames: Option<String>,
+    record_count: u64,
     trace_state: Option<State>,
     trace_practice: Option<String>,
     /// The receiver's paper tape (port of PaperTape.gd): marks, labels and
@@ -189,6 +195,7 @@ fn parse_args() -> Args {
         interactive: true,
         seed_menu_morse: None,
         tape_phase: None,
+        record_frames: None,
     };
     let mut iter = std::env::args().skip(1);
     while let Some(arg) = iter.next() {
@@ -225,6 +232,9 @@ fn parse_args() -> Args {
             "--screen" => {
                 args.screen = iter.next().unwrap_or_else(|| "main".to_string());
                 args.interactive = false;
+            }
+            "--record-frames" => {
+                args.record_frames = iter.next();
             }
             "--tape-phase" => {
                 args.tape_phase = iter.next().and_then(|value| value.parse().ok());
@@ -342,6 +352,11 @@ impl App {
         let mut settings = Settings::load(&settings_path);
         if !settings_path.exists() && config::env_flag("MORSE_NO_CRT") {
             settings.crt = false;
+        }
+        if let Some(dir) = &args.record_frames {
+            if let Err(err) = std::fs::create_dir_all(dir) {
+                eprintln!("record-frames {dir}: {err}");
+            }
         }
         // Audio starts a few frames in (see the main loop): on the Pi 1B's
         // single core the startup render burst starves the fresh ALSA thread
@@ -694,6 +709,8 @@ impl App {
             composite_dirty: true,
             composite_state: None,
             live_keys: std::collections::HashMap::new(),
+            record_frames: args.record_frames.clone(),
+            record_count: 0,
             dump_crt: std::env::var_os("MORSE_DUMP_CRT").map(|p| p.to_string_lossy().into_owned()),
             dump_crt_at: std::env::var("MORSE_DUMP_CRT_AT")
                 .ok()
@@ -3184,6 +3201,19 @@ async fn main() {
                 }
                 image.export_png(path);
                 app.dump_crt = None;
+            }
+        }
+        // Demo recording (--record-frames): dump the presented frame
+        // (tube included) every second frame for an offline GIF/MP4.
+        if app.frames % 2 == 0 {
+            if let Some(dir) = app.record_frames.clone() {
+                let mut image = get_screen_data();
+                for pixel in image.bytes.chunks_exact_mut(4) {
+                    pixel[3] = 255;
+                }
+                let path = format!("{dir}/f{:05}.png", app.record_count);
+                app.record_count += 1;
+                image.export_png(&path);
             }
         }
         // Golden runs (--frames) shoot at frame 2; timed interactive runs

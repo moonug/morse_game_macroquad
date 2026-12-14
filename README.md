@@ -9,6 +9,9 @@ Macroquad renderer is being checked against Godot reference PNGs; all nine
 screens are captured in 1024x768 and 1280x720 with dynamic clock/date/LED areas
 masked for regression checks. Passing those checks does not imply parity.
 
+![Gameplay](docs/demo.gif)
+([MP4](docs/demo.mp4) — recorded locally with `--record-frames`, driven by the morse key over UDP; see `tools/record_demo.py`.)
+
 ## Deferred hardware
 
 The megohmmeter is intentionally deferred. Its original coils use GPIO12/GPIO13,
