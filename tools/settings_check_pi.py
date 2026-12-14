@@ -107,30 +107,39 @@ def main():
         wait_log("state Settings", 60, "settings screen")
         print("Settings opened by keying P", flush=True)
 
-        key(".-.-.")  # AR: CRT off (row 0 selected)
-        wait_log("setting CRT TUBE=off", 30, "CRT off")
-        key(".-.-.")  # AR: CRT on
-        wait_log("setting CRT TUBE=on", 30, "CRT on")
+        # Expectations follow the snapshot: the operator may have
+        # toggled rows by hand since the last check (persistence!).
+        snap = json.loads(saved_settings) if saved_settings.strip() else {}
+        base = {k: snap.get(k, True) for k in
+                ("crt", "sidetone", "ether", "music", "sound")}
+        onoff = lambda v: "on" if v else "off"
+
+        key(".-.-.")  # AR: CRT flips (row 0 selected)
+        wait_log(f"setting CRT TUBE={onoff(not base['crt'])}", 30, "CRT flip")
+        key(".-.-.")  # AR: CRT back
+        wait_log(f"setting CRT TUBE={onoff(base['crt'])}", 30, "CRT back")
 
         key(".")       # next row: KEY SOUND
         key(".-.-.")
-        wait_log("setting KEY SOUND=off", 30, "KEY SOUND off")
+        wait_log(f"setting KEY SOUND={onoff(not base['sidetone'])}", 30,
+                 "KEY SOUND flip")
 
         key(".")       # next row: ETHER
         key(".-.-.")
-        wait_log("setting ETHER=off", 30, "ETHER off")
+        wait_log(f"setting ETHER={onoff(not base['ether'])}", 30, "ETHER flip")
 
         data = json.loads(read_settings())
-        assert data["crt"] is True and data["sidetone"] is False \
-            and data["ether"] is False and data["music"] is True \
-            and data["sound"] is True, f"unexpected settings.json: {data}"
+        expected = dict(base, sidetone=not base["sidetone"],
+                        ether=not base["ether"])
+        assert data == expected, f"unexpected settings.json: {data}"
         print(f"settings.json persisted: {data}", flush=True)
 
-        key(".-.-.")   # ETHER on
-        wait_log("setting ETHER=on", 30, "ETHER on")
+        key(".-.-.")   # ETHER back
+        wait_log(f"setting ETHER={onoff(base['ether'])}", 30, "ETHER back")
         key("-")       # previous row: KEY SOUND
-        key(".-.-.")   # KEY SOUND on
-        wait_log("setting KEY SOUND=on", 30, "KEY SOUND on")
+        key(".-.-.")   # KEY SOUND back
+        wait_log(f"setting KEY SOUND={onoff(base['sidetone'])}", 30,
+                 "KEY SOUND back")
 
         key("...-.-")  # SK: back to menu
         wait_log("state MainMenu", 30, "menu after SK")
