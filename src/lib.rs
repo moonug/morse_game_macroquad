@@ -8,7 +8,6 @@ pub mod ether;
 pub mod input;
 pub mod metrics;
 pub mod morse;
-pub mod practice;
 pub mod render;
 pub mod rhythm;
 pub mod rng;

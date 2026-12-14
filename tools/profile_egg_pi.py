@@ -57,17 +57,7 @@ COOLDOWN_S = 15
 # src/egg.rs DURATION = 13.0 (egg lifetime is wall-clock); +3s margin.
 EGG_WAIT_S = 16
 
-INJECT_88 = r"""
-import socket, time
-s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-def key(d):
-    s.sendto(b"DOWN", ("127.0.0.1", 5005)); time.sleep(0.05)
-    s.sendto(("UP %s" % d).encode(), ("127.0.0.1", 5005)); time.sleep(0.25)
-for _ in range(2):  # "8" = ---.. , twice
-    for el in "---..":
-        key(0.08 if el == "." else 0.5)
-    time.sleep(0.9)
-"""
+from pi_injector import INJECT_88
 
 # Rust Duration debug units: ns below 1us (the cache-hit path approaches
 # zero), then us/ms/s.

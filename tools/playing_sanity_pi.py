@@ -23,22 +23,7 @@ PI = "%s@%s" % (os.environ["MORSE_PI_USER"], os.environ["MORSE_PI_HOST"]) \
 GAME = "/home/moonug/morse-pi1/morse-pi1"
 LOG = "/tmp/morse-playing-sanity.log"
 
-# Runs on the Pi; one morse code per line on stdin, "ok" per line back.
-INJECTOR = r"""
-import socket, sys, time
-s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-def key(d):
-    s.sendto(b"DOWN", ("127.0.0.1", 5005)); time.sleep(0.05)
-    s.sendto(("UP %s" % d).encode(), ("127.0.0.1", 5005)); time.sleep(0.25)
-for line in sys.stdin:
-    code = line.strip()
-    if not code:
-        continue
-    for el in code:
-        key(0.08 if el == "." else 0.5)
-    time.sleep(0.9)
-    print("ok", flush=True)
-"""
+from pi_injector import INJECTOR
 
 # Rust Duration debug units: ns below 1us, then us/ms/s.
 # The visible-frame metric is the tick gap on Playing: the incremental

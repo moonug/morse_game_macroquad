@@ -41,35 +41,7 @@ GAME = "/home/moonug/morse-pi1/morse-pi1"
 GAME_LOG = "/tmp/morse-e2e.log"
 GAME_SHOT = "/tmp/morse-e2e-practice.png"
 
-MORSE = {
-    "A": ".-", "B": "-...", "C": "-.-.", "D": "-..", "E": ".", "F": "..-.",
-    "G": "--.", "H": "....", "I": "..", "J": ".---", "K": "-.-", "L": ".-..",
-    "M": "--", "N": "-.", "O": "---", "P": ".--.", "Q": "--.-", "R": ".-.",
-    "S": "...", "T": "-", "U": "..-", "V": "...-", "W": ".--", "X": "-..-",
-    "Y": "-.--", "Z": "--..",
-}
-# Matches morse.rs: HH is the 8-dot error prosign, SK is ...-.-.
-PROSIGN = {"BT": "-...-", "SK": "...-.-", "AR": ".-.-.", "HH": "........", "AS": ".-..."}
-
-# Runs on the Pi; one morse code per stdin line, "ok" per line on stdout.
-# Timings match /tmp/inject_start_pi.py: the UP datagram carries the element
-# duration, so decode does not depend on ssh latency.
-# Timing contract shared with tools/e2e_crt_pi.py — update both.
-INJECTOR = r"""
-import socket, sys, time
-s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-def key(d):
-    s.sendto(b"DOWN", ("127.0.0.1", 5005)); time.sleep(0.05)
-    s.sendto(("UP %s" % d).encode(), ("127.0.0.1", 5005)); time.sleep(0.25)
-for line in sys.stdin:
-    code = line.strip()
-    if not code:
-        continue
-    for el in code:
-        key(0.08 if el == "." else 0.5)
-    time.sleep(0.9)  # letter gap, so the decoder settles the letter
-    print("ok", flush=True)
-"""
+from pi_injector import INJECTOR, MORSE, PROSIGN
 
 
 class Fail(Exception):
@@ -159,16 +131,22 @@ class TraceLog:
 class Keyer:
     def __init__(self, pi):
         source = base64.b64encode(INJECTOR.encode()).decode()
-        self.proc = subprocess.Popen(
-            ["ssh", "-o", "BatchMode=yes", pi.target,
-             "python3 -u -c \"import base64;exec(base64.b64decode('"
-             + source + "'))\""],
-            stdin=subprocess.PIPE, stdout=subprocess.PIPE, bufsize=0,
-        )
+        try:
+            self.proc = subprocess.Popen(
+                ["ssh", "-o", "BatchMode=yes", pi.target,
+                 "python3 -u -c \"import base64;exec(base64.b64decode('"
+                 + source + "'))\""],
+                stdin=subprocess.PIPE, stdout=subprocess.PIPE, bufsize=0,
+            )
+        except OSError as error:
+            raise Fail(f"injector ssh spawn failed: {error}") from error
 
     def key(self, code, what):
-        self.proc.stdin.write(code.encode() + b"\n")
-        self.proc.stdin.flush()
+        try:
+            self.proc.stdin.write(code.encode() + b"\n")
+            self.proc.stdin.flush()
+        except (BrokenPipeError, OSError) as error:
+            raise Fail(f"injector ssh dead while sending {what}: {error}") from error
         deadline = time.monotonic() + 30
         buf = b""
         while time.monotonic() < deadline:
