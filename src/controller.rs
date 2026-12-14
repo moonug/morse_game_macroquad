@@ -173,7 +173,9 @@ impl GameController {
             return effects;
         }
         let dot = rhythm.on_release(now, duration);
-        self.current_sequence.push(if dot { '.' } else { '-' });
+        if self.current_sequence.len() < 16 {
+            self.current_sequence.push(if dot { '.' } else { '-' });
+        }
         self.last_element_time = now;
         self.word_last_release = now;
         state.cursor_visible = true;
@@ -728,7 +730,9 @@ impl GameController {
             return effects;
         }
         let dot = rhythm.on_release(now, duration);
-        self.current_sequence.push(if dot { '.' } else { '-' });
+        if self.current_sequence.len() < 16 {
+            self.current_sequence.push(if dot { '.' } else { '-' });
+        }
         self.last_element_time = now;
         state.cursor_visible = true;
         state.cursor_timer = now;

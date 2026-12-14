@@ -86,7 +86,9 @@ impl Rhythm {
         }
         if in_letter && self.last_release >= 0.0 {
             let gap = now - self.last_release;
-            self.seq_gaps.push(gap);
+            if self.seq_gaps.len() < 16 {
+                self.seq_gaps.push(gap);
+            }
             if gap < self.letter_gap() {
                 self.gap_avg = (self.gap_avg + (gap - self.gap_avg) * Self::ALPHA).clamp(0.04, 0.4);
                 self.recent_gaps.push(gap);
@@ -178,7 +180,9 @@ impl Rhythm {
 
     pub fn on_release(&mut self, now: f64, duration: f64) -> bool {
         self.last_release = now;
-        self.seq_durations.push(duration);
+        if self.seq_durations.len() < 16 {
+            self.seq_durations.push(duration);
+        }
         let dot = self.is_dot(duration);
         if dot {
             self.dot_avg =

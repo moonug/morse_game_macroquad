@@ -53,6 +53,7 @@ impl SocketClock {
                 || (*header).cmsg_type != libc::SCM_TIMESTAMPNS
                 || (*header).cmsg_len
                     < libc::CMSG_LEN(std::mem::size_of::<libc::timespec>() as _) as _
+                || (*header).cmsg_len as usize > msg.msg_controllen as usize
             {
                 return Ok((len as usize, read_at));
             }

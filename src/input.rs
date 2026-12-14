@@ -29,7 +29,7 @@ pub fn parse_packet(packet: &[u8]) -> BridgeEvent {
         (Some("UP"), Some(seconds), None) => seconds
             .parse::<f64>()
             .ok()
-            .filter(|value| value.is_finite() && *value >= 0.0)
+            .filter(|value| value.is_finite() && *value >= 0.0 && *value <= 10.0)
             .map(BridgeEvent::Up)
             .unwrap_or_else(|| BridgeEvent::Invalid(text.to_string())),
         _ => BridgeEvent::Invalid(text.to_string()),
@@ -56,10 +56,14 @@ impl BridgeInput {
         let local_addr = socket.local_addr()?;
         #[cfg(target_os = "linux")]
         let mut kernel_clock = timestamp::SocketClock::enable(&socket);
-        let (sender, receiver) = mpsc::channel();
+        // Bounded queue: a local flood cannot grow memory without limit
+        // during a slow frame; excess events are dropped (the newest
+        // keypress wins by arriving after the drop stops).
+        let (sender, receiver) = mpsc::sync_channel(256);
         thread::spawn(move || {
             let mut buf = [0_u8; 128];
             let mut last = None;
+            let mut recv_errors = 0u32;
             loop {
                 #[cfg(target_os = "linux")]
                 let result = match &mut kernel_clock {
@@ -69,14 +73,26 @@ impl BridgeInput {
                 #[cfg(not(target_os = "linux"))]
                 let result = socket.recv(&mut buf).map(|len| (len, Instant::now()));
                 let (len, at) = match result {
-                    Ok(packet) => packet,
+                    Ok(packet) => {
+                        recv_errors = 0;
+                        packet
+                    }
                     Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
-                    Err(_) => break,
+                    Err(err) => {
+                        recv_errors += 1;
+                        if recv_errors == 1 {
+                            eprintln!("bridge input: recv error {err} (continuing)");
+                        }
+                        thread::sleep(std::time::Duration::from_millis(10));
+                        continue;
+                    }
                 };
                 let at = last.map_or(at, |prev: Instant| prev.max(at));
                 last = Some(at);
-                if sender.send((at, parse_packet(&buf[..len]))).is_err() {
-                    break;
+                match sender.try_send((at, parse_packet(&buf[..len]))) {
+                    Ok(()) => {}
+                    Err(mpsc::TrySendError::Full(_)) => {}
+                    Err(mpsc::TrySendError::Disconnected(_)) => break,
                 }
             }
         });
@@ -93,7 +109,9 @@ impl BridgeInput {
     }
 
     pub fn poll(&self) -> Vec<(Instant, BridgeEvent)> {
-        self.receiver.try_iter().collect()
+        // Cap per-frame processing: a queued flood drains over several
+        // frames instead of one giant batch in a single handle pass.
+        self.receiver.try_iter().take(64).collect()
     }
 }
 
@@ -113,6 +131,8 @@ mod tests {
         assert!(matches!(parse_packet(b"UP nope"), BridgeEvent::Invalid(_)));
         assert!(matches!(parse_packet(b"UP NaN"), BridgeEvent::Invalid(_)));
         assert!(matches!(parse_packet(b"UP -1"), BridgeEvent::Invalid(_)));
+        assert!(matches!(parse_packet(b"UP 11"), BridgeEvent::Invalid(_)));
+        assert!(matches!(parse_packet(b"UP 1e308"), BridgeEvent::Invalid(_)));
         assert!(matches!(
             parse_packet(b"DOWN extra"),
             BridgeEvent::Invalid(_)

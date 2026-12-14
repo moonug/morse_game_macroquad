@@ -58,7 +58,9 @@ impl PaperTape {
             if self.letter_start < 0 {
                 self.letter_start = self.marks.len() as isize;
             }
-            self.marks.push((now, -1.0));
+            if self.marks.len() < 4096 {
+                self.marks.push((now, -1.0));
+            }
         } else if self.marks.last().is_some_and(|m| m.1 < 0.0) {
             self.marks.last_mut().unwrap().1 = now;
         }

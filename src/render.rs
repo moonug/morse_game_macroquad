@@ -417,7 +417,7 @@ impl Renderer {
             glow_halos: std::cell::RefCell::new(HashMap::new()),
             glow_pending: std::cell::RefCell::new(Vec::new()),
             // MORSE_NO_HALO=1 forces the 33-draw fallback (A/B debugging).
-            glow_material: if std::env::var_os("MORSE_NO_HALO").is_some() {
+            glow_material: if crate::config::env_flag("MORSE_NO_HALO") {
                 None
             } else {
                 load_material(
@@ -453,12 +453,12 @@ impl Renderer {
             ether_paper_key: std::cell::Cell::new(String::new()),
             ether_panel_cached: false,
             egg_profile: EggProfile {
-                blank: std::env::var_os("MORSE_EGG_BLANK").is_some(),
-                no_neon: std::env::var_os("MORSE_EGG_NO_NEON").is_some(),
-                no_trails: std::env::var_os("MORSE_EGG_NO_TRAILS").is_some(),
-                no_flux: std::env::var_os("MORSE_EGG_NO_FLUX").is_some(),
-                no_halo_blit: std::env::var_os("MORSE_EGG_NO_HALO_BLIT").is_some(),
-                no_core: std::env::var_os("MORSE_EGG_NO_CORE").is_some(),
+                blank: crate::config::env_flag("MORSE_EGG_BLANK"),
+                no_neon: crate::config::env_flag("MORSE_EGG_NO_NEON"),
+                no_trails: crate::config::env_flag("MORSE_EGG_NO_TRAILS"),
+                no_flux: crate::config::env_flag("MORSE_EGG_NO_FLUX"),
+                no_halo_blit: crate::config::env_flag("MORSE_EGG_NO_HALO_BLIT"),
+                no_core: crate::config::env_flag("MORSE_EGG_NO_CORE"),
             },
         };
         renderer.recompute(width, height);

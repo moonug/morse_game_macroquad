@@ -64,13 +64,26 @@ impl HighScores {
 
     pub fn load_scores(&mut self) {
         self.scores.clear();
-        if self.save_path.as_os_str().is_empty() || !self.save_path.exists() {
+        if self.save_path.as_os_str().is_empty() {
             self.ensure_tables();
             return;
         }
-        if let Ok(text) = std::fs::read_to_string(&self.save_path) {
-            if let Ok(parsed) = serde_json::from_str::<HashMap<String, Vec<ScoreEntry>>>(&text) {
-                self.scores = parsed;
+        match read_capped(&self.save_path) {
+            Ok(text) => {
+                match serde_json::from_str::<HashMap<String, Vec<ScoreEntry>>>(&text) {
+                    Ok(parsed) => self.scores = parsed,
+                    Err(err) => {
+                        eprintln!("scores: {} is unreadable ({err}); quarantining",
+                                  self.save_path.display());
+                        quarantine(&self.save_path);
+                    }
+                }
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+            Err(err) => {
+                eprintln!("scores: {} failed to load ({err}); quarantining",
+                          self.save_path.display());
+                quarantine(&self.save_path);
             }
         }
         self.ensure_tables();
@@ -83,12 +96,25 @@ impl HighScores {
     }
 
     fn load_archive(&mut self) {
-        if self.archive_path.as_os_str().is_empty() || !self.archive_path.exists() {
+        if self.archive_path.as_os_str().is_empty() {
             return;
         }
-        if let Ok(text) = std::fs::read_to_string(&self.archive_path) {
-            if let Ok(parsed) = serde_json::from_str::<HashMap<String, Vec<String>>>(&text) {
-                self.archive = parsed;
+        match read_capped(&self.archive_path) {
+            Ok(text) => {
+                match serde_json::from_str::<HashMap<String, Vec<String>>>(&text) {
+                    Ok(parsed) => self.archive = parsed,
+                    Err(err) => {
+                        eprintln!("scores: {} is unreadable ({err}); quarantining",
+                                  self.archive_path.display());
+                        quarantine(&self.archive_path);
+                    }
+                }
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+            Err(err) => {
+                eprintln!("scores: {} failed to load ({err}); quarantining",
+                          self.archive_path.display());
+                quarantine(&self.archive_path);
             }
         }
     }
@@ -121,12 +147,19 @@ impl HighScores {
             return false;
         }
         list.push(telegram_id.to_string());
-        if !self.archive_path.as_os_str().is_empty() {
-            if let Ok(text) = serde_json::to_string_pretty(&self.archive) {
-                let _ = write_atomic(&self.archive_path, text.as_bytes());
+        if self.archive_path.as_os_str().is_empty() {
+            return true;
+        }
+        match serde_json::to_string_pretty(&self.archive)
+            .map_err(std::io::Error::other)
+            .and_then(|text| write_atomic(&self.archive_path, text.as_bytes()))
+        {
+            Ok(()) => true,
+            Err(err) => {
+                eprintln!("scores: archive save failed: {err}");
+                false
             }
         }
-        true
     }
 
     pub fn add_score(&mut self, mut entry: ScoreEntry) {
@@ -143,7 +176,9 @@ impl HighScores {
         let list = self.scores.entry(table).or_default();
         list.push(entry);
         list.sort_by(better);
-        let _ = self.save_scores();
+        if let Err(err) = self.save_scores() {
+            eprintln!("scores: save failed: {err}");
+        }
     }
 
     pub fn best_for(&self, nickname: &str, difficulty: &str) -> Option<&ScoreEntry> {
@@ -247,21 +282,58 @@ pub fn better(a: &ScoreEntry, b: &ScoreEntry) -> std::cmp::Ordering {
         .then_with(|| a.time_taken.total_cmp(&b.time_taken))
 }
 
-/// Write to a sibling temp file, fsync, and rename into place so a power
-/// cut on the Pi cannot leave a truncated or half-written JSON file.
+/// Upper bound for scores/archive JSON reads: real files are tiny, and
+/// an unbounded read of a corrupt/symlinked file hangs or OOMs the Pi.
+const MAX_JSON_BYTES: u64 = 16 * 1024 * 1024;
+
+fn read_capped(path: &Path) -> std::io::Result<String> {
+    let len = std::fs::metadata(path)?.len();
+    if len > MAX_JSON_BYTES {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "file too large",
+        ));
+    }
+    std::fs::read_to_string(path)
+}
+
+/// Move an unreadable save file aside so the next save cannot silently
+/// overwrite the only copy of the player's records.
+fn quarantine(path: &Path) {
+    let bad = path.with_extension("bad");
+    if let Err(err) = std::fs::rename(path, &bad) {
+        eprintln!("scores: could not quarantine {}: {err}", path.display());
+    }
+}
+
+/// Write to a unique sibling temp file, fsync, rename into place, then
+/// fsync the parent directory so a power cut on the Pi cannot lose the
+/// rename or follow a pre-planted symlink at the temp path.
 fn write_atomic(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
     use std::io::Write;
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static TMP_COUNTER: AtomicU64 = AtomicU64::new(0);
+    let counter = TMP_COUNTER.fetch_add(1, Ordering::Relaxed);
     let mut tmp_name = path
         .file_name()
         .ok_or_else(|| std::io::Error::new(std::io::ErrorKind::InvalidInput, "missing file name"))?
         .to_os_string();
-    tmp_name.push(".tmp");
+    tmp_name.push(format!(".tmp-{}-{counter}", std::process::id()));
     let tmp = path.with_file_name(tmp_name);
-    let mut file = std::fs::File::create(&tmp)?;
+    let mut file = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&tmp)?;
     file.write_all(bytes)?;
     file.sync_all()?;
     drop(file);
-    std::fs::rename(&tmp, path)
+    std::fs::rename(&tmp, path)?;
+    if let Some(dir) = path.parent() {
+        if let Ok(dir_file) = std::fs::File::open(dir) {
+            let _ = dir_file.sync_all();
+        }
+    }
+    Ok(())
 }
 
 fn timestamp() -> String {
@@ -315,6 +387,22 @@ mod tests {
         b.difficulty = "telegram".to_string();
         b.telegrams = 2;
         assert_eq!(better(&b, &a), std::cmp::Ordering::Less);
+    }
+
+    #[test]
+    fn corrupt_scores_file_is_quarantined_not_wiped() {
+        let dir = std::env::temp_dir().join(format!("morse-corrupt-{}", std::process::id()));
+        let path = dir.join("high_scores.json");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(&path, b"{not json").unwrap();
+
+        let scores = HighScores::new(&path, dir.join("telegram_archive.json"));
+        assert!(!path.exists(), "corrupt file must be moved aside");
+        assert!(path.with_extension("bad").exists());
+        assert!(scores.scores["easy"].is_empty());
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

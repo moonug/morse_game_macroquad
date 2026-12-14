@@ -1,4 +1,10 @@
 pub const DIT: f64 = 0.16;
+
+/// Boolean environment toggle: exactly `"1"` enables. Presence alone
+/// (e.g. a leaked `MORSE_NO_CRT=0`) must not silently flip behavior.
+pub fn env_flag(name: &str) -> bool {
+    std::env::var(name).map_or(false, |value| value == "1")
+}
 pub const DOT_DURATION: f64 = DIT;
 pub const DASH_DURATION: f64 = 3.0 * DIT;
 pub const LETTER_GAP: f64 = 2.0 * DASH_DURATION;

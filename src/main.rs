@@ -242,7 +242,7 @@ fn parse_args() -> Args {
 
 fn window_conf() -> Conf {
     let args = parse_args();
-    let fullscreen = args.interactive && std::env::var_os("MORSE_WINDOWED").is_none();
+    let fullscreen = args.interactive && !config::env_flag("MORSE_WINDOWED");
     // Pi 1B FKMS rejects asynchronous flips, logging an error on every swap.
     let vsync = fullscreen && cfg!(all(target_os = "linux", target_arch = "arm"));
     Conf {
@@ -330,7 +330,7 @@ impl App {
         // Expand the logical canvas to fill widescreen. The stock Godot
         // 4:3 window instead keeps its aspect ratio and adds side bars.
         // Windowed and seeded captures keep the requested size.
-        let fullscreen = args.interactive && std::env::var_os("MORSE_WINDOWED").is_none();
+        let fullscreen = args.interactive && !config::env_flag("MORSE_WINDOWED");
         let (width, height) = if fullscreen {
             let (sw, sh) = (screen_width(), screen_height());
             let scale = (sw / 1024.0).min(sh / 768.0);
@@ -365,7 +365,7 @@ impl App {
         } else {
             None
         };
-        if std::env::var_os("MORSE_TRACE").is_some() {
+        if config::env_flag("MORSE_TRACE") || std::env::var("MORSE_TRACE").map_or(false, |v| v == "2") {
             eprintln!(
                 "trace: startup screen {}x{} logical {}x{} crt {:?}",
                 screen_width(),
@@ -389,7 +389,7 @@ impl App {
                 eprintln!("CRT shader unavailable");
                 std::process::exit(2);
             }
-            if std::env::var_os("MORSE_NO_CRT").is_some() {
+            if config::env_flag("MORSE_NO_CRT") {
                 eprintln!("warning: MORSE_NO_CRT ignored in --screenshot-crt mode");
             }
         }
@@ -658,14 +658,15 @@ impl App {
             tape_phase: args.tape_phase,
             last_tick_at: Instant::now(),
             last_heartbeat_at: Instant::now(),
-            trace: std::env::var_os("MORSE_TRACE").is_some(),
+            trace: config::env_flag("MORSE_TRACE")
+                || std::env::var("MORSE_TRACE").map_or(false, |v| v == "2"),
             // The kiosk runs with MORSE_TRACE=1: one heartbeat per 5s must
             // not flood the SD journal; the per-frame lines are opt-in.
-            no_pace: std::env::var_os("MORSE_NO_PACE").is_some(),
-            crt_full: std::env::var_os("MORSE_CRT_FULL").is_some(),
-            no_crt_env: std::env::var_os("MORSE_NO_CRT").is_some(),
-            no_cache_env: std::env::var_os("MORSE_NO_CACHE").is_some(),
-            egg_no_cache_env: std::env::var_os("MORSE_EGG_NO_CACHE").is_some(),
+            no_pace: config::env_flag("MORSE_NO_PACE"),
+            crt_full: config::env_flag("MORSE_CRT_FULL"),
+            no_crt_env: config::env_flag("MORSE_NO_CRT"),
+            no_cache_env: config::env_flag("MORSE_NO_CACHE"),
+            egg_no_cache_env: config::env_flag("MORSE_EGG_NO_CACHE"),
             dump_cache: std::env::var_os("MORSE_DUMP_CACHE")
                 .map(|p| p.to_string_lossy().into_owned()),
             composite_dirty: true,
@@ -1399,7 +1400,9 @@ impl App {
     /// the press started on.
     fn menu_morse_release(&mut self, duration: f64, now: f64) {
         let dot = self.rhythm.on_release(now, duration);
-        self.menu_sequence.push(if dot { '.' } else { '-' });
+        if self.menu_sequence.len() < 16 {
+            self.menu_sequence.push(if dot { '.' } else { '-' });
+        }
         self.menu_last_element = now;
         if self.trace {
             eprintln!(
@@ -2769,14 +2772,24 @@ const IDLE_RETURN_SECONDS: f64 = 90.0;
 const ALLOWED_NICK_CHARS: &str = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
 
 fn data_path(name: &str) -> std::path::PathBuf {
+    // XDG allows relative paths in theory, but an empty/relative value
+    // would silently scatter saves under the launch CWD; require absolute.
     let base = std::env::var("XDG_DATA_HOME")
-        .map(std::path::PathBuf::from)
-        .or_else(|_| {
-            std::env::var("HOME").map(|home| std::path::PathBuf::from(home).join(".local/share"))
+        .ok()
+        .filter(|value| {
+            !value.is_empty() && std::path::Path::new(value).is_absolute()
         })
-        .unwrap_or_else(|_| std::path::PathBuf::from("."));
+        .map(std::path::PathBuf::from)
+        .or_else(|| {
+            std::env::var("HOME")
+                .ok()
+                .map(|home| std::path::PathBuf::from(home).join(".local/share"))
+        })
+        .unwrap_or_else(|| std::path::PathBuf::from("."));
     let dir = base.join("morse-pi1");
-    let _ = std::fs::create_dir_all(&dir);
+    if let Err(err) = std::fs::create_dir_all(&dir) {
+        eprintln!("data dir {}: {err}", dir.display());
+    }
     dir.join(name)
 }
 

@@ -141,7 +141,7 @@ pub struct Crt {
 
 impl Crt {
     pub fn new(width: f32, height: f32) -> Option<Self> {
-        let flat = std::env::var_os("MORSE_CRT_FLAT").is_some();
+        let flat = crate::config::env_flag("MORSE_CRT_FLAT");
         let load = |fragment: &str| {
             load_material(
                 ShaderSource::Glsl {
