@@ -8,6 +8,14 @@ use std::path::Path;
 
 pub const ROW_COUNT: usize = 5;
 pub const ROW_LABELS: [&str; ROW_COUNT] = ["CRT TUBE", "KEY SOUND", "ETHER", "MUSIC", "SOUND"];
+/// One-line explanations under each row label (the settings sheet).
+pub const ROW_SUBTITLES: [&str; ROW_COUNT] = [
+    "CURVED TUBE PICTURE",
+    "SIDETONE WHILE YOU KEY",
+    "BAND NOISE + STATIONS",
+    "MUSIC OF THE 88 EASTER EGG",
+    "MASTER SOUND SWITCH",
+];
 
 fn default_true() -> bool {
     true
@@ -140,6 +148,12 @@ mod tests {
         settings.save(&path).unwrap();
         assert_eq!(Settings::load(&path), settings);
         let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn every_row_has_a_subtitle() {
+        assert_eq!(ROW_SUBTITLES.len(), ROW_COUNT);
+        assert!(ROW_SUBTITLES.iter().all(|s| !s.is_empty()));
     }
 
     #[test]

@@ -13,6 +13,11 @@
 # the 18px atlas sheet fixed the license-card text). The residual is
 # diffuse micro-phase (AE <0.25% of pixels; paper/corner/scanline means
 # match the reference to <0.5).
+# 2026-12-14 (settings menu): the main CRT rows re-baselined to worst
+# observed x1.15 (906 -> 1050, 843 -> 970). The SETTINGS menu row and
+# the extended KEY hint are a deliberate divergence from the Godot
+# reference (Godot has no settings screen); flat main rows still pass
+# their original thresholds. The diff is localized to the new row.
 main	1024x768	1747	23473
 main	1280x720	1627	23429
 main-morse	1024x768	1628	23096
@@ -33,8 +38,8 @@ game_over	1024x768	1798	25255
 game_over	1280x720	1641	25674
 shift_end	1024x768	1197	19617
 shift_end	1280x720	1229	19869
-main-crt	1024x768	329	-
-main-crt	1280x720	385	-
+main-crt	1024x768	1050	-
+main-crt	1280x720	970	-
 difficulty-crt	1024x768	370	-
 difficulty-crt	1280x720	285	-
 nickname-crt	1024x768	584	-

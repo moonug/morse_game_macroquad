@@ -133,7 +133,8 @@ share of 3-period frames on cache redraws.
 
 ### Settings screen (P)
 
-Key `P` (.--.) in the main menu opens Settings (paddle is the
+The SETTINGS row in the main menu (or keying `P`, .--.) opens
+Settings (paddle is the
 primary control: `.`/`-` move, `.-.-.` applies, SK leaves; arrow
 keys + Enter mirror it). Rows: CRT TUBE, KEY SOUND (sidetone),
 ETHER (same flag as the AS prosign), MUSIC (egg fanfare), SOUND

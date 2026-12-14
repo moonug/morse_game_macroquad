@@ -199,6 +199,12 @@ impl GameState {
                 action: "high_scores",
                 note: "WHO WORKED THE LINE",
             },
+            MenuOption {
+                text: "SETTINGS",
+                key: "P",
+                action: "settings",
+                note: "CRT / SOUND / ETHER PREFS",
+            },
         ];
         self.selected_menu_index = 0;
     }
@@ -534,8 +540,10 @@ mod tests {
     #[test]
     fn menu_selection_wraps() {
         let mut state = GameState::new();
+        // Four entries (START/SCHOOL/LOG/SETTINGS): wrap lands on the last.
         state.move_menu_selection(-1);
-        assert_eq!(state.selected_menu_index, 2);
+        assert_eq!(state.selected_menu_index, 3);
+        assert_eq!(state.selected_menu_action(), "settings");
         state.move_menu_selection(1);
         assert_eq!(state.selected_menu_index, 0);
     }

@@ -1921,7 +1921,7 @@ impl Renderer {
         self.draw_row(2, &self.sep_heavy(), config::colors::BORDER);
         self.draw_row(
             self.rows - 4,
-            &self.fmt(". / - ROW   .-.-. APPLY   SK MENU"),
+            &self.fmt(". NEXT  - PREV  .-.-. APPLY  ...-.- MENU"),
             config::colors::HINT,
         );
         self.draw_status_bar("", false);
@@ -1971,8 +1971,9 @@ impl Renderer {
         let advance = self.advance(small);
         let left = rect.x + 44.0;
         let value_x = rect.x + rect.w - 44.0 - 8.0 * advance;
-        let first_y = rect.y + 26.0 + 34.0 + self.char_h;
-        let step = 2.0 * self.char_h;
+        let first_y = rect.y + 26.0 + 34.0 + self.char_h * 0.75;
+        // Label + subtitle per row: 3 char rows per setting.
+        let step = 3.0 * self.char_h;
         for row in 0..crate::settings::ROW_COUNT {
             let y = first_y + row as f32 * step;
             if state.settings_index == row {
@@ -1980,7 +1981,7 @@ impl Renderer {
                     rect.x + 10.0,
                     y - self.char_h * 0.75,
                     rect.w - 20.0,
-                    self.char_h * 1.5,
+                    self.char_h * 2.4,
                     rgba(alpha(INK_BLUE, 0.18)),
                 );
             }
@@ -2003,6 +2004,13 @@ impl Renderer {
                 if on { "ON" } else { "OFF" },
                 small,
                 if on { INK_GREEN } else { INK_RED },
+            );
+            self.ink_text(
+                left,
+                y + self.char_h * 0.95,
+                crate::settings::ROW_SUBTITLES[row],
+                small,
+                alpha(INK, 0.5),
             );
         }
     }
@@ -4406,7 +4414,7 @@ impl Renderer {
 
         y = row_y(6);
         draw_rectangle(left, y - 12.0, right - left, 1.0, rgba(alpha(INK, 0.45)));
-        let key_hint = "KEY: ... START  .-. SCHOOL  .-.. LOG";
+        let key_hint = "KEY: ... START  .-. SCHOOL  .-.. LOG  .--. SETTINGS";
         self.ink_text(
             right - key_hint.len() as f32 * advance,
             y,
