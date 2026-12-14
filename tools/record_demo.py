@@ -113,7 +113,8 @@ def main():
         wait_log("state Playing", 60, "playing")
         for ch in "MORSE":
             keyer.key(MORSE[ch], f"letter {ch}")
-        keyer.key("........", "HH error prosign")
+        # No HH error prosign: its tube glitch tears frame edges for
+        # several frames and reads as cropping damage in a GIF.
         time.sleep(4)  # tape creep + fuse burn
     finally:
         keyer.stop()
