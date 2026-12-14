@@ -90,9 +90,14 @@ def main():
     os.makedirs(FRAMES)
     env = dict(os.environ, MORSE_WINDOWED="1", MORSE_TRACE="1")
     with open(LOG, "w") as log:
+        # Windowed at the kiosk's logical 1365x768 (not 1280x720):
+        # renderer rows derive from logical height, and at 720 the
+        # ether monitor collapses to one teleprinter line and the
+        # MORSE INPUT label rides onto the dial. 1365x768 windowed
+        # reproduces the fullscreen kiosk layout pixel-for-pixel.
         game = subprocess.Popen(
             [BIN, "--record-frames", FRAMES, "--seconds", str(SECONDS),
-             "--width", "1280", "--height", "720"],
+             "--width", "1365", "--height", "768"],
             env=env, stdout=log, stderr=subprocess.STDOUT, cwd=REPO,
         )
     keyer = Keyer()
