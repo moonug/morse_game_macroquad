@@ -61,6 +61,14 @@ impl GameController {
         }
     }
 
+    /// Entropy-seeded controller for interactive runs; fixed-seed
+    /// construction stays for screenshot/golden determinism.
+    pub fn new_entropy() -> Self {
+        let mut controller = Self::new(0);
+        controller.rng = Rng::from_entropy();
+        controller
+    }
+
     pub fn start_new_game(&mut self, state: &mut GameState, rhythm: &mut Rhythm, now: f64) {
         self.key_check_dot = 0.0;
         state.change_state(State::Ready, rhythm, now);

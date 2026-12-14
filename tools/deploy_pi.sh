@@ -1,8 +1,8 @@
 #!/bin/sh
-# Deploy the ARMv6 build to the Pi kiosk and restart only the game unit.
+# Deploy the ARMv6 build to the Pi kiosk and restart both units.
 # Run after the release build per docs/armv6-build.md. Produces the
 # whole deploy target: the persistent binary AND hardware/key_bridge.py
-# in ~/morse-pi1. The bridge and Xorg units are untouched.
+# in ~/morse-pi1. The Xorg unit is untouched.
 set -eu
 
 HOST=${1:-${MORSE_PI_HOST:?set MORSE_PI_HOST to the kiosk address}}
@@ -29,13 +29,15 @@ rsync --partial -e "$SSH" "$BRIDGE" "$USER@$HOST:$DIR/key_bridge.py.tmp"
 $SSH "$USER@$HOST" \
     "chmod +x $DEST.tmp && mv $DEST.tmp $DEST && \
      mv $DIR/key_bridge.py.tmp $DIR/key_bridge.py && \
-     sudo systemctl restart morse-game.service"
+     sudo systemctl restart morse-game.service morse-bridge.service"
 
 # The unit legitimately sits in 'activating' for minutes after a
 # restart (the boot probes) - poll for active instead of one shot.
 deadline=$(($(date +%s) + 120))
 while true; do
-    state=$($SSH "$USER@$HOST" "systemctl is-active morse-game.service")
+    # is-active exits nonzero while activating/failed — under set -e a
+    # bare assignment would kill the poll on the first iteration.
+    state=$($SSH "$USER@$HOST" "systemctl is-active morse-game.service") || true
     [ "$state" = "active" ] && break
     [ "$(date +%s)" -lt "$deadline" ] || {
         echo "morse-game.service did not reach active within 120s (last: $state)" >&2
@@ -50,4 +52,4 @@ if [ -z "$after" ] || [ "$after" = "0" ] || [ "$after" = "$before" ]; then
     exit 1
 fi
 
-echo "deployed $BIN + key_bridge.py to $USER@$HOST:$DIR, morse-game.service restarted (MainPID $before -> $after)"
+echo "deployed $BIN + key_bridge.py to $USER@$HOST:$DIR, morse-game.service and morse-bridge.service restarted (game MainPID $before -> $after)"

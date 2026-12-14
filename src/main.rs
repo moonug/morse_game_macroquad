@@ -613,7 +613,11 @@ impl App {
             last_bridge_packet: None,
             rhythm: Rhythm::new(),
             words,
-            controller: GameController::new(7),
+            controller: if args.interactive {
+                GameController::new_entropy()
+            } else {
+                GameController::new(7)
+            },
             key_down_since: None,
             key_down_at: 0.0,
             audio,
@@ -1761,11 +1765,24 @@ impl App {
                 );
             }
         }
-        if self.trace {
-            for effect in &effects {
-                if let Effect::SetEther(on) = effect {
-                    eprintln!("trace: ether set {on}");
+        for effect in &effects {
+            match effect {
+                // Ear practice mutes the ether engine (and hiss via
+                // audio.apply below); mirror toggle_ether so the state
+                // and the controller's restore-on-leave stay consistent.
+                Effect::SetEther(on) => {
+                    self.ether_on = *on;
+                    self.ether.set_enabled(*on, now);
+                    self.controller.sync_ether(*on);
+                    if self.trace {
+                        eprintln!("trace: ether set {on}");
+                    }
                 }
+                Effect::SpeedChanged { faster } => {
+                    self.state.speed_change_time = now;
+                    self.state.speed_change_faster = *faster;
+                }
+                _ => {}
             }
         }
         if let Some(audio) = &mut self.audio {

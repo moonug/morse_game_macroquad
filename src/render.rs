@@ -1570,7 +1570,7 @@ impl Renderer {
             inner.x + inner.w / 2.0,
             inner.y + 11.0,
             "LM#9",
-            small - 3,
+            small - 2,
             rgba(INK_BLUE),
         );
         let c = vec2(inner.x + inner.w / 2.0, inner.y + inner.h / 2.0 - 2.0);
@@ -1611,7 +1611,7 @@ impl Renderer {
             0.0,
             1.0,
             &format!("{day} {month_name}"),
-            small - 3,
+            small - 2,
             rgba(ink),
         );
         self.ink_text_centered(0.0, 14.0, year, small - 4, rgba(ink));
@@ -4129,7 +4129,7 @@ impl Renderer {
                 left + label_w,
                 y - 4.0,
                 "2 ERRORS MAX EACH",
-                small - 3,
+                small - 2,
                 alpha(INK, 0.55),
             );
         }
