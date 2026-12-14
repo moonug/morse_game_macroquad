@@ -27,7 +27,7 @@ audio thread, which otherwise leaves the game silent for the session.
 ## Deploy and kiosk autostart
 
 The canonical kiosk deploy target is the Pi's wifi address
-`moonug@$MORSE_PI_HOST`; the ethernet address `$MORSE_PI_HOST` is the
+`$MORSE_PI_USER@$MORSE_PI_HOST`; the ethernet address `$MORSE_PI_HOST` is the
 secondary/flaky path. The kiosk binary lives persistently at
 `/home/moonug/morse-pi1/morse-pi1`
 (`/tmp` is tmpfs and is wiped on reboot; a manual `/tmp/morse-pi1` run
@@ -121,9 +121,9 @@ Install on a fresh Pi:
 
 ```sh
 scp pi/morse-bridge.service pi/morse-game.service \
-    pi/morse-xorg.service moonug@$MORSE_PI_HOST:
-scp pi/xorg-kiosk.conf pi/morse-xorg-wait-for-drm.conf moonug@$MORSE_PI_HOST:
-ssh moonug@$MORSE_PI_HOST 'sudo mv ~/morse-*.service /etc/systemd/system/ \
+    pi/morse-xorg.service $MORSE_PI_USER@$MORSE_PI_HOST:
+scp pi/xorg-kiosk.conf pi/morse-xorg-wait-for-drm.conf $MORSE_PI_USER@$MORSE_PI_HOST:
+ssh $MORSE_PI_USER@$MORSE_PI_HOST 'sudo mv ~/morse-*.service /etc/systemd/system/ \
     && sudo chown root:root /etc/systemd/system/morse-*.service \
     && sudo chmod 644 /etc/systemd/system/morse-*.service \
     && sudo mv ~/xorg-kiosk.conf /etc/X11/xorg.conf.d/99-morse-kiosk.conf \

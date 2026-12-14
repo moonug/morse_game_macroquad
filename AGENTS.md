@@ -19,7 +19,7 @@ Rust/Macroquad port of the Morse BBS game for Raspberry Pi 1B, using a Godot bui
 ## Running and verifying
 
 - Building for the Pi: follow `docs/armv6-build.md` — a generic ARM target builds but crashes with `Illegal instruction`; the explicit `-C target-cpu=arm1176jzf-s` flags there are required.
-- Deploy target: Pi at $MORSE_PI_HOST (ethernet) or $MORSE_PI_HOST (wifi), user `moonug`; start `key_bridge.py` with `setsid nohup ... &` so it survives SSH disconnects.
+- Deploy target: Pi at $MORSE_PI_HOST (kiosk address), user `$MORSE_PI_USER` (falls back to your login); start `key_bridge.py` with `setsid nohup ... &` so it survives SSH disconnects.
 - Golden verification is a pair: capture actual with `cargo run -- --no-bridge --frames 3 --screenshot ... --screen <state>`, then `tools/compare_golden.sh` (full commands in `README.md`). The compare is decidable: it exits 0/1/2 against per-screen thresholds in `golden/thresholds.tsv` (baseline +10%); re-baselining is a deliberate TSV edit. Run `tools/compare_golden_selftest.sh` after touching `compare_golden.sh`.
 
 ## Conventions that differ from defaults

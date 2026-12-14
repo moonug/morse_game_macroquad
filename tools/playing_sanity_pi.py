@@ -10,13 +10,16 @@ the "playing dynamic took" trace lines.
 Exit 0 when Playing was reached and samples were collected.
 """
 
+import getpass
+import os
 import re
 import statistics
 import subprocess
 import sys
 import time
 
-PI = "moonug@$MORSE_PI_HOST"
+PI = "%s@%s" % (os.environ.get("MORSE_PI_USER", getpass.getuser()),
+                os.environ.get("MORSE_PI_HOST", ""))
 GAME = "/home/moonug/morse-pi1/morse-pi1"
 LOG = "/tmp/morse-playing-sanity.log"
 

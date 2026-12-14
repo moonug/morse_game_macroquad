@@ -5,8 +5,8 @@
 # in ~/morse-pi1. The bridge and Xorg units are untouched.
 set -eu
 
-HOST=${1:-$MORSE_PI_HOST}
-USER=${2:-moonug}
+HOST=${1:-${MORSE_PI_HOST:?set MORSE_PI_HOST to the kiosk address}}
+USER=${2:-${MORSE_PI_USER:-$(id -un)}}
 BIN=target/arm-unknown-linux-gnueabihf/release/morse-pi1
 BRIDGE=hardware/key_bridge.py
 DIR=/home/moonug/morse-pi1

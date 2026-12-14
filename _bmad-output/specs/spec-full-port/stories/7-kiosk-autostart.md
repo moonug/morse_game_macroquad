@@ -56,7 +56,7 @@ deferred: []
 
 **Execution:**
 - `pi/morse-bridge.service` + `pi/morse-game.service` -- systemd user units (bridge: python3 key_bridge.py from ~/morse-pi1; game: the persistent binary, DISPLAY=:0, After/Requires the bridge and morse-xorg.service, Restart=on-failure) -- the kiosk
-- `tools/deploy_pi.sh` -- copies the built ARMv6 binary to moonug@$MORSE_PI_HOST:/home/moonug/morse-pi1/morse-pi1 and restarts only morse-game.service (ssh + rsync --partial for flaky wifi) -- the update flow
+- `tools/deploy_pi.sh` -- copies the built ARMv6 binary to $MORSE_PI_USER@$MORSE_PI_HOST:/home/moonug/morse-pi1/morse-pi1 and restarts only morse-game.service (ssh + rsync --partial for flaky wifi) -- the update flow
 - Pi: install both units (systemctl --user or system, matching how morse-xorg runs — determined on the Pi), enable them, copy the current binary to the persistent path -- installation
 - Pi reboot test: reboot, no SSH intervention, then verify from the Mac: bridge pid + UDP 5005, game pid, xwd grab shows the menu through the tube -- the proof
 - `docs/armv6-build.md` -- deploy section: persistent path, deploy script, service management, /tmp flow marked dev-only -- docs stay true

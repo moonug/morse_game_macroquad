@@ -3,3 +3,6 @@
 .DS_Store
 /golden/actual/
 /golden/diff/
+__pycache__/
+/golden/diff-*.png
+/golden/pi-*.png

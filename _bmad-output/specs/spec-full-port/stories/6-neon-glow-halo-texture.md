@@ -112,7 +112,7 @@ Status: done-checkpoint pending (user acceptance)
 **Done checkpoint — decisions owed by the user:**
 1. Accept egg at 108.5ms median (−36%) or commission further egg-scene work (remaining cost is scene + CRT pass, not glow — a different story).
 2. Eyeball the egg glow on the Pi tube once the Pi is back (evidence frames from Mac look correct: target/egg-evidence/).
-3. The Pi ($MORSE_PI_HOST/.141) went hard offline mid-story and needs a physical power check; /tmp/morse-pi1 there holds the final build.
+3. The Pi ($MORSE_PI_HOST-placeholder/.141) went hard offline mid-story and needs a physical power check; /tmp/morse-pi1 there holds the final build.
 
 **Verification:** goldens 4/4 exit 0 + fallback-path compare PASS (orchestrator); fmt/clippy/test green (34); Pi numbers from same-binary A/B sessions before the outage.
 

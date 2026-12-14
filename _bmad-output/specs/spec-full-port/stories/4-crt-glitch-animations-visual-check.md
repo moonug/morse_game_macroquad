@@ -50,7 +50,7 @@ deferred: []
 - `src/main.rs:1274` -- `error_time` set on a wrong letter; `crt.draw(..., error_time)` at 1587; stamp_start/sign_start flow at 500-501
 - `tools/e2e_practice_pi.py` -- the pattern to reuse: ssh preflight, detached game start with MORSE_TRACE, UDP injector, run()/Fail wrapper; a sibling driver, not an edit of it
 - `target/e2e-practice/trace.log` -- example of trace timing on the Pi (state transitions ~1-2s after injection; frame stalls up to 28s cold)
-- Pi: $MORSE_PI_HOST (wifi; ethernet .141 flaky), Xorg via morse-xorg.service at 1920x1080, key bridge running, game binary /tmp/morse-pi1 (current after story 3)
+- Pi: $MORSE_PI_HOST-placeholder (wifi; ethernet .141 flaky), Xorg via morse-xorg.service at 1920x1080, key bridge running, game binary /tmp/morse-pi1 (current after story 3)
 - Read-only: `../morse_game_godot_github` (reference visuals), `hardware/key_bridge.py`
 
 ## Tasks & Acceptance
@@ -70,7 +70,7 @@ deferred: []
 
 ## Auto Run Result
 
-Run date: 2026-12-06, Pi at $MORSE_PI_HOST (wifi), game /tmp/morse-pi1 (story-3 build).
+Run date: 2026-12-06, Pi at $MORSE_PI_HOST-placeholder (wifi), game /tmp/morse-pi1 (story-3 build).
 Driver: `tools/e2e_crt_pi.py` (new, committed) — exit 0 on the full runs;
 clean `FAIL: cannot reach ...` on an unreachable host (tested).
 Guard: `cargo fmt --check` ok, `cargo test` 34 passed (no src/ changes).

@@ -24,7 +24,7 @@ deferred: []
 **Always:**
 - Dispatch semantics copy the reference exactly: back → leave_practice + MainMenu (practice) / abort path (elsewhere, already works); clear → clear_practice_input; ether → the existing ether toggle; next → toggle_practice_mode; replay → replay_practice_sound.
 - The E2E driver runs the real path: game on the Pi under Xorg, datagrams to UDP 127.0.0.1:5005 (`DOWN` / `UP <seconds>`), assertions from `MORSE_TRACE=1` stderr — no test-only code paths in the game.
-- The driver is committed (`tools/`) and re-runnable; Pi access via ssh moonug@$MORSE_PI_HOST (wifi) or .141 (ethernet).
+- The driver is committed (`tools/`) and re-runnable; Pi access via ssh $MORSE_PI_USER@$MORSE_PI_HOST (wifi) or .141 (ethernet).
 - src changes require the ARMv6 rebuild + redeploy per docs/armv6-build.md before the Pi run.
 
 **Never:**

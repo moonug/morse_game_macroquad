@@ -26,7 +26,8 @@ not a driver failure; the frames are kept either way. Infra problems
 (Pi unreachable, Xorg/bridge/game/xwd missing) exit 1 with a clear
 error, never a hang or traceback.
 
-Usage: python3 tools/e2e_crt_pi.py [--host $MORSE_PI_HOST] [--user moonug]
+Usage: python3 tools/e2e_crt_pi.py [--host PI_HOST] [--user PI_USER]
+       (host from MORSE_PI_HOST if --host is omitted)
            [--artifacts target/e2e-crt]
            [--scenario poweron|idle|stamp|signature|glitch]...
            [--selftest]
@@ -35,6 +36,7 @@ Exits 0 when the capture run completed, 1 on infrastructure failure.
 
 import argparse
 import base64
+import getpass
 import gzip
 import os
 import re
@@ -488,8 +490,10 @@ def grab(pi, artifacts, events, prefix, count, timeout, what):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--host", default="$MORSE_PI_HOST")
-    parser.add_argument("--user", default="moonug")
+    parser.add_argument("--host", default=os.environ.get("MORSE_PI_HOST"))
+    parser.add_argument("--user",
+                        default=os.environ.get("MORSE_PI_USER",
+                                               getpass.getuser()))
     parser.add_argument("--artifacts", default="target/e2e-crt")
     parser.add_argument("--scenario", action="append",
                         choices=["poweron", "idle", "stamp", "signature",
@@ -501,6 +505,8 @@ def main():
     args = parser.parse_args()
     if args.selftest:
         return selftest()
+    if not args.host:
+        sys.exit("set MORSE_PI_HOST or pass --host")
     artifacts = Path(args.artifacts)
     try:
         artifacts.mkdir(parents=True, exist_ok=True)

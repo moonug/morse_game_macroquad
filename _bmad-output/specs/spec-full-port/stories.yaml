@@ -96,7 +96,7 @@
     no SSH session.
   spec_checkpoint: true
   invoke_dev_with: >-
-    Pi: $MORSE_PI_HOST (ethernet) / $MORSE_PI_HOST (wifi), user moonug,
+    Pi: $MORSE_PI_HOST (ethernet) / $MORSE_PI_HOST-placeholder (wifi), user moonug,
     passwordless sudo; key bridge must also start detached.
 - id: "8"
   title: Final Pi acceptance session

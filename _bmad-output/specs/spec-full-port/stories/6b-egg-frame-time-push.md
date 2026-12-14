@@ -59,7 +59,7 @@ deferred:
 - `src/main.rs` -- MORSE_TRACE timing lines (`egg frame took`, `playing dynamic took`); env toggles MORSE_NO_CRT / MORSE_NO_HALO exist
 - `golden/reference/*-crt-*.png` + `golden/thresholds.tsv` -- the story-6c tube gate (RMSE-only rows)
 - `docs/armv6-build.md` -- frame-cost table (egg 108.5ms median, Playing ~62ms, idle ~34ms) and the draw-call-cost lesson
-- Pi: $MORSE_PI_HOST, morse-xorg inactive after reboot (start it), bridge running, /tmp/morse-pi1 = story-6 build
+- Pi: $MORSE_PI_HOST-placeholder, morse-xorg inactive after reboot (start it), bridge running, /tmp/morse-pi1 = story-6 build
 - Read-only: Godot checkouts, `hardware/key_bridge.py`
 
 ## Tasks & Acceptance
@@ -78,7 +78,7 @@ deferred:
 - Given `cargo test` + clippy + fmt, when run, then all pass.
 - Given any visible change beyond measurement noise, when detected, then it is flagged for the done checkpoint, not shipped silently.
 
-## Profile (2026-12-07, Pi $MORSE_PI_HOST, same binary, env toggles)
+## Profile (2026-12-07, Pi $MORSE_PI_HOST-placeholder, same binary, env toggles)
 
 Environment after the reboot: morse-xorg restarted, key bridge restarted
 (pid 914, ~18% CPU steady — same script as story 6), X at 1920x1080

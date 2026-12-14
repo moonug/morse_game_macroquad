@@ -17,12 +17,14 @@ Artifacts (target/e2e-practice/): trace.log from the tested session, and
 practice-boot.png — a fresh deterministic boot capture of the practice
 screen, not the tested session's framebuffer.
 
-Usage: python3 tools/e2e_practice_pi.py [--host $MORSE_PI_HOST] [--user moonug]
+Usage: python3 tools/e2e_practice_pi.py [--host PI_HOST] [--user PI_USER]
+       (host from MORSE_PI_HOST if --host is omitted)
 Exits 0 on pass, 1 on failure (preflight errors are explicit, never a hang).
 """
 
 import argparse
 import base64
+import getpass
 import os
 import re
 import select
@@ -189,10 +191,14 @@ class Keyer:
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--host", default="$MORSE_PI_HOST")
-    parser.add_argument("--user", default="moonug")
+    parser.add_argument("--host", default=os.environ.get("MORSE_PI_HOST"))
+    parser.add_argument("--user",
+                        default=os.environ.get("MORSE_PI_USER",
+                                               getpass.getuser()))
     parser.add_argument("--artifacts", default="target/e2e-practice")
     args = parser.parse_args()
+    if not args.host:
+        sys.exit("set MORSE_PI_HOST or pass --host")
     artifacts = Path(args.artifacts)
     artifacts.mkdir(parents=True, exist_ok=True)
 
