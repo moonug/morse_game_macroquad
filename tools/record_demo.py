@@ -2,21 +2,31 @@
 """Capture a live demo sequence locally for docs/demo.gif (+mp4).
 
 Runs the game windowed on this machine with --record-frames (PNG per
-second frame), drives it with the morse key over local UDP 5005
-(the shared pi_injector snippet, unchanged): menu ether life ->
-START -> stamp -> callsign -> Ready -> key check -> Playing with a
-few keyed letters. The game exits by itself at --seconds; frames
-land in target/demo-frames/.
+second frame), drives it with the morse key over local UDP 5005:
+menu ether life -> Radio School practice, keying the shown letters
+correctly (read from the trace, like tools/e2e_practice_pi.py).
+The game exits by itself at --seconds; frames land in
+target/demo-frames/.
 
-Encode afterwards (verify the frames are all 1280x720 first —
-the macOS window backing store occasionally resizes a few frames
-in, which needs a crop + -start_number past the resize):
-  ffmpeg -y -framerate 30 -i target/demo-frames/f%05d.png -filter_complex "[0:v]fps=12,scale=960:-1:flags=lanczos,split[x][y];[x]palettegen=stats_mode=diff[p];[y][p]paletteuse=dither=bayer:bayer_scale=5" docs/demo.gif
-  ffmpeg -y -framerate 30 -i target/demo-frames/f%05d.png -vf "fps=15,scale=960:-1:flags=lanczos" -c:v libx264 -crf 23 -pix_fmt yuv420p docs/demo.mp4
+The local injector HOLDS the key for the real element duration
+(DOWN, sleep(dur), UP <dur>) unlike the Pi drivers' pi_injector
+(DOWN, sleep .05, UP <dur>): decoding uses the carried duration
+either way, but tape ink marks are drawn from wall-clock press /
+release times — with a .05s hold every dash renders as a dot.
+
+At 1365x768 windowed (the kiosk's logical size — at 1280x720 the
+renderer derives fewer rows and the ether monitor collapses).
+Frames come from a render target at the exact logical size (the
+--record-frames hook re-draws the tube pass there), so they are
+always 1365x768 regardless of macOS window backing-store resizes.
+Encode afterwards (first 21s: power-on, menu, practice letters):
+  ffmpeg -y -framerate 30 -i target/demo-frames/f%05d.png -filter_complex "[0:v]fps=12,scale=960:-1:flags=lanczos,split[x][y];[x]palettegen=stats_mode=diff[p];[y][p]paletteuse=dither=bayer:bayer_scale=5" -frames:v 252 docs/demo.gif
+  ffmpeg -y -framerate 30 -i target/demo-frames/f%05d.png -vf "fps=15,scale=960:-1:flags=lanczos" -frames:v 315 docs/demo.mp4
 """
 
 import base64
 import os
+import re
 import select
 import subprocess
 import sys
@@ -25,34 +35,72 @@ import time
 HERE = os.path.dirname(os.path.abspath(__file__))
 REPO = os.path.dirname(HERE)
 sys.path.insert(0, HERE)
-from pi_injector import INJECTOR, MORSE  # noqa: E402
+from pi_injector import MORSE  # noqa: E402
 
 BIN = os.path.join(REPO, "target", "release", "morse-pi1")
 FRAMES = os.path.join(REPO, "target", "demo-frames")
 LOG = os.path.join(REPO, "target", "demo.log")
 SECONDS = 40
 
+# Local real-hold injector (see module docstring for why it differs
+# from pi_injector.INJECTOR). One morse code per stdin line, "ok" ack.
+INJECTOR = r"""
+import socket, sys, time
+s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+def key(d):
+    s.sendto(b"DOWN", ("127.0.0.1", 5005)); time.sleep(d)
+    s.sendto(("UP %s" % d).encode(), ("127.0.0.1", 5005)); time.sleep(0.25)
+for line in sys.stdin:
+    line = line.strip()
+    if not line:
+        continue
+    for el in line:
+        key(0.08 if el == "." else 0.5)
+    time.sleep(0.9)  # letter gap, so the decoder settles the letter
+    print("ok", flush=True)
+"""
+
+KOCH_RE = re.compile(r"trace: practice koch:(\S):[a-z]+:(\d+):(\d+):(\w+)")
+
 
 class Fail(Exception):
     pass
 
 
+def log_text():
+    try:
+        with open(LOG) as fh:
+            return fh.read()
+    except FileNotFoundError:
+        return ""
+
+
 def wait_log(pattern, timeout_s, what):
     deadline = time.time() + timeout_s
     while time.time() < deadline:
-        try:
-            with open(LOG) as fh:
-                if pattern in fh.read():
-                    return
-        except FileNotFoundError:
-            pass
+        if pattern in log_text():
+            return
+        time.sleep(0.5)
+    raise Fail(f"timed out ({timeout_s}s) waiting for {what}; see {LOG}")
+
+
+def wait_koch(completed, timeout_s, what):
+    """Wait for a koch trace line showing `completed` correct letters;
+    return the letter it shows next. Only white lines count: green is
+    the just-answered letter (next letter arrives 0.75s later) — keying
+    from it replays the old letter against the new one."""
+    deadline = time.time() + timeout_s
+    while time.time() < deadline:
+        hits = [m for m in KOCH_RE.finditer(log_text())
+                if int(m.group(2)) == completed and m.group(4) == "white"]
+        if hits:
+            return hits[-1].group(1)
         time.sleep(0.5)
     raise Fail(f"timed out ({timeout_s}s) waiting for {what}; see {LOG}")
 
 
 class Keyer:
-    """Local morse injector: same snippet/timing as the Pi drivers,
-    talking to the game's UDP 5005 on this machine."""
+    """Local morse injector over UDP 5005 (real-hold variant above)."""
 
     def __init__(self):
         source = base64.b64encode(INJECTOR.encode()).decode()
@@ -90,11 +138,6 @@ def main():
     os.makedirs(FRAMES)
     env = dict(os.environ, MORSE_WINDOWED="1", MORSE_TRACE="1")
     with open(LOG, "w") as log:
-        # Windowed at the kiosk's logical 1365x768 (not 1280x720):
-        # renderer rows derive from logical height, and at 720 the
-        # ether monitor collapses to one teleprinter line and the
-        # MORSE INPUT label rides onto the dial. 1365x768 windowed
-        # reproduces the fullscreen kiosk layout pixel-for-pixel.
         game = subprocess.Popen(
             [BIN, "--record-frames", FRAMES, "--seconds", str(SECONDS),
              "--width", "1365", "--height", "768"],
@@ -103,24 +146,17 @@ def main():
     keyer = Keyer()
     try:
         wait_log("audio init done", 90, "audio init")
-        time.sleep(4)  # menu ether life: stations, teleprinter, lamps
-        keyer.key("...", "S start")
-        wait_log("state DifficultySelect", 30, "difficulty select")
-        keyer.key("-.", "N easy")
-        wait_log("state NicknameInput", 30, "callsign screen")
-        time.sleep(2)  # stamp animation
-        keyer.key(".", "callsign char")
-        keyer.key(".-.-.", "AR confirm")
-        wait_log("state Ready", 30, "ready screen")
-        keyer.key(".", "key check dot")
-        keyer.key("-", "key check dash")
-        keyer.key(".", "key check dot 2")
-        wait_log("state Playing", 60, "playing")
-        for ch in "MORSE":
-            keyer.key(MORSE[ch], f"letter {ch}")
-        # No HH error prosign: its tube glitch tears frame edges for
-        # several frames and reads as cropping damage in a GIF.
-        time.sleep(4)  # tape creep + fuse burn
+        time.sleep(3)  # menu ether life: stations, teleprinter, lamps
+        keyer.key(".-.", "R practice")
+        wait_log("state Practice", 30, "practice screen")
+        # Koch: read the shown letter from the trace, key it right.
+        for done in range(4):
+            letter = wait_koch(done, 30, f"koch letter after {done}")
+            if letter == "?":
+                raise Fail("koch letter masked in trace")
+            keyer.key(MORSE[letter], f"koch letter {letter}")
+            wait_koch(done + 1, 30, f"koch completed={done + 1}")
+        time.sleep(3)  # tape creep with the marks we just keyed
     finally:
         keyer.stop()
     try:

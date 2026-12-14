@@ -169,6 +169,13 @@ struct App {
     /// --record-frames dir (demo capture); None off. record_count names frames.
     record_frames: Option<String>,
     record_count: u64,
+    /// Capture target at the exact presented size: the window framebuffer
+    /// is not trustworthy for capture (the macOS backing store resizes a
+    /// few frames in and crops the picture), so the tube pass is re-drawn
+    /// into this target and read back.
+    record_target: Option<RenderTarget>,
+    /// Texture the last present_scene showed (egg cache or CRT target).
+    presented: Option<Texture2D>,
     trace_state: Option<State>,
     trace_practice: Option<String>,
     /// The receiver's paper tape (port of PaperTape.gd): marks, labels and
@@ -711,6 +718,8 @@ impl App {
             live_keys: std::collections::HashMap::new(),
             record_frames: args.record_frames.clone(),
             record_count: 0,
+            record_target: None,
+            presented: None,
             dump_crt: std::env::var_os("MORSE_DUMP_CRT").map(|p| p.to_string_lossy().into_owned()),
             dump_crt_at: std::env::var("MORSE_DUMP_CRT_AT")
                 .ok()
@@ -2743,6 +2752,7 @@ impl App {
     }
 
     fn present_scene(&mut self, texture: &Texture2D, crt_on: bool) {
+        self.presented = Some(texture.clone());
         let started = Instant::now();
         if self.deep_trace {
             // Split probe at the scene pass's natural end (the camera
@@ -3205,15 +3215,55 @@ async fn main() {
         }
         // Demo recording (--record-frames): dump the presented frame
         // (tube included) every second frame for an offline GIF/MP4.
+        // Re-drawn into a target at the exact presented size instead of
+        // get_screen_data: the macOS window backing store resizes a few
+        // frames in (1365x768 -> 1269x662 when last measured), which
+        // cropped the right/bottom of every framebuffer capture. This
+        // runs after draw() completed, at the same safe point the dump
+        // above readbacks use; the next frame sets its cameras afresh.
         if app.frames % 2 == 0 {
             if let Some(dir) = app.record_frames.clone() {
-                let mut image = get_screen_data();
-                for pixel in image.bytes.chunks_exact_mut(4) {
-                    pixel[3] = 255;
+                if let Some(texture) = app.presented.clone() {
+                    let (w, h) = (app.screen_w, app.screen_h);
+                    if app.record_target.is_none() {
+                        let target = render_target(w as u32, h as u32);
+                        target.texture.set_filter(FilterMode::Linear);
+                        app.record_target = Some(target);
+                    }
+                    let target = app.record_target.clone().unwrap();
+                    set_camera(&Camera2D {
+                        render_target: Some(target.clone()),
+                        zoom: vec2(2.0 / w, -2.0 / h),
+                        target: vec2(w / 2.0, h / 2.0),
+                        ..Default::default()
+                    });
+                    clear_background(BLACK);
+                    if app.settings.crt && app.crt.is_some() {
+                        let now = get_time() as f64;
+                        let error_time = app.state.error_time;
+                        app.crt.as_mut().unwrap().draw(&texture, now, error_time);
+                    } else {
+                        draw_texture_ex(
+                            &texture,
+                            0.0,
+                            0.0,
+                            WHITE,
+                            DrawTextureParams {
+                                dest_size: Some(vec2(w, h)),
+                                flip_y: true,
+                                ..Default::default()
+                            },
+                        );
+                    }
+                    set_default_camera();
+                    let mut image = target.texture.get_texture_data();
+                    for pixel in image.bytes.chunks_exact_mut(4) {
+                        pixel[3] = 255;
+                    }
+                    let path = format!("{dir}/f{:05}.png", app.record_count);
+                    app.record_count += 1;
+                    image.export_png(&path);
                 }
-                let path = format!("{dir}/f{:05}.png", app.record_count);
-                app.record_count += 1;
-                image.export_png(&path);
             }
         }
         // Golden runs (--frames) shoot at frame 2; timed interactive runs
