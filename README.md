@@ -161,6 +161,9 @@ of the full-port spec) will do it.
 synthetic images and temporary threshold rows — run it after touching
 `compare_golden.sh`.
 
-## ARMv6 build
+## Builds
 
-See `docs/armv6-build.md`.
+Cross-builds for Pi 1/2 (32-bit), Pi 3/4/5 (64-bit) and RISC-V
+(VisionFive 2): `just build pi1|pi2|pi345|rv64`, `just build-all`,
+`just package <target>` — plus CI artifacts on every push and
+release assets on `v*` tags. See `docs/armv6-build.md`.

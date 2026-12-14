@@ -1,5 +1,38 @@
 # ARMv6 build
 
+## Build targets (just)
+
+All board builds go through `tools/build-target.sh` (zig cross-link +
+per-arch ALSA sysroot), exposed as just recipes:
+
+| Key | Board | Rust target | CPU |
+|---|---|---|---|
+| `pi1` | Pi 1B | `arm-unknown-linux-gnueabihf` | `arm1176jzf-s` |
+| `pi2` | Pi 2 | `armv7-unknown-linux-gnueabihf` | `cortex-a7` |
+| `pi345` | Pi 3/4/5 (64-bit OS) | `aarch64-unknown-linux-gnu` | generic |
+| `rv64` | VisionFive 2 (RISC-V) | `riscv64gc-unknown-linux-gnu` | generic |
+
+```sh
+just build pi1        # one target (default)
+just build-all        # all four
+just package pi345    # target/dist/morse-pi1-pi345-<version>.tar.xz + sha256
+just smoke pi345      # qemu/native screenshot smoke (xvfb-run or DISPLAY)
+just test             # host unit tests
+```
+
+GitHub Actions (`.github/workflows/build.yml`) runs `just test`,
+packages all four targets on every push/PR, smoke-runs them in
+per-arch containers (rv64 best-effort), and publishes release assets
+on `v*` tags. Runtime glibc floors measured on the shipped binaries:
+arm/armv7 and rv64 need GLIBC_2.34, aarch64 GLIBC_2.35 — Debian
+bookworm+ (the zig linker targets `.2.36`/`.2.38` for aarch64/rv64
+because their libasound references newer versioned symbols;
+bookworm/trixie glibc satisfies them). The RISC-V build is
+compile/QEMU-verified only — on-device GL on the VisionFive 2
+(BXE-4-32/mesa powervr) is unproven.
+
+The manual Pi 1 recipe below is what `just build pi1` runs.
+
 Requirements: Rust target `arm-unknown-linux-gnueabihf`, Zig, and an ARMv6
 ALSA sysroot for `libasound.so.2`.
 

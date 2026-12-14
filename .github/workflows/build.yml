@@ -1,0 +1,164 @@
+name: build
+
+on:
+  push:
+    branches: [master]
+    tags: ["v*"]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  ZIG_VERSION: "0.17.1"
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: just
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Install native dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libasound2-dev libx11-dev libgl1-mesa-dev pkg-config
+      - run: just test
+
+  cross:
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - key: pi1
+          - key: pi2
+          - key: pi345
+          - key: rv64
+    env:
+      MORSE_SYSROOT_ROOT: ${{ runner.temp }}/morse-pi1-sysroots
+    steps:
+      - uses: actions/checkout@v4
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: just
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Install Zig (pinned, checksum from ziglang index)
+        run: |
+          set -euo pipefail
+          read URL SHA < <(python3 - <<'PY'
+          import json, os, urllib.request
+          ver = os.environ["ZIG_VERSION"]
+          d = json.load(urllib.request.urlopen("https://ziglang.org/download/index.json"))
+          e = d[ver]["x86_64-linux"]
+          print(e["tarball"], e["shasum"])
+          PY
+          )
+          curl -fsSL -o zig.tar.xz "$URL"
+          echo "$SHA  zig.tar.xz" | sha256sum -c -
+          tar -xf zig.tar.xz -C "$RUNNER_TEMP"
+          echo "$RUNNER_TEMP/zig-x86_64-linux-$ZIG_VERSION" >> "$GITHUB_PATH"
+      - name: Cache ALSA sysroots
+        uses: actions/cache@v4
+        with:
+          path: ${{ runner.temp }}/morse-pi1-sysroots
+          key: sysroots-v1-${{ matrix.key }}
+      - name: Cache cargo target
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            target
+          key: cargo-${{ matrix.key }}-${{ hashFiles('Cargo.lock') }}
+          restore-keys: |
+            cargo-${{ matrix.key }}-
+      - name: Package ${{ matrix.key }}
+        env:
+          VERSION: ${{ startsWith(github.ref, 'refs/tags/v') && github.ref_name || '' }}
+        run: just package ${{ matrix.key }}
+      - uses: actions/upload-artifact@v4
+        with:
+          name: dist-${{ matrix.key }}
+          path: target/dist/*
+          if-no-files-found: error
+          retention-days: 30
+
+  smoke:
+    needs: cross
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - key: pi1
+            platform: linux/arm/v7
+            image: arm32v7/ubuntu:24.04
+            continue-on-error: false
+          - key: pi2
+            platform: linux/arm/v7
+            image: arm32v7/ubuntu:24.04
+            continue-on-error: false
+          - key: pi345
+            platform: linux/arm64
+            image: arm64v8/ubuntu:24.04
+            continue-on-error: false
+          - key: rv64
+            platform: linux/riscv64
+            image: debian:trixie
+            continue-on-error: true
+    continue-on-error: ${{ matrix.continue-on-error }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: docker/setup-qemu-action@v3
+      - uses: actions/download-artifact@v4
+        with:
+          name: dist-${{ matrix.key }}
+          path: target/dist
+      - name: Smoke ${{ matrix.key }} (${{ matrix.platform }})
+        run: |
+          set -euo pipefail
+          tar -xJf target/dist/morse-pi1-${{ matrix.key }}-*.tar.xz
+          docker run --rm --platform ${{ matrix.platform }} \
+            -v "$PWD:/work" -w /work ${{ matrix.image }} \
+            sh -c 'apt-get update -qq \
+              && (apt-get install -y -qq xvfb libx11-6 libxi6 libxkbcommon0 libgl1 libegl1 libgl1-mesa-dri libasound2t64 \
+                  || apt-get install -y -qq xvfb libx11-6 libxi6 libxkbcommon0 libgl1 libegl1 libgl1-mesa-dri libasound2) \
+              && ./tools/smoke-target.sh ${{ matrix.key }}'
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: smoke-${{ matrix.key }}
+          path: target/smoke-${{ matrix.key }}.png
+          if-no-files-found: ignore
+
+  release:
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: cross
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: dist-*
+          merge-multiple: true
+          path: dist
+      - name: Publish release assets
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" dist/* --clobber
+          else
+            gh release create "$TAG" dist/* --title "$TAG" --generate-notes
+          fi
