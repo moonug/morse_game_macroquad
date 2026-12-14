@@ -109,6 +109,28 @@ dependency:
   misplaced picture. A bare `exec xterm` .xinitrc (the pre-openbox
   version) works but keeps the windowed 1024x768 picture.
 
+### Frame budget on the Pi 1B (measured 2026-12-14)
+
+Steady Playing (incremental composite, fullscreen 1280x720): tick-gap
+median **33.4ms = 30fps**, and the period quantizes to vsync multiples
+(33.4 = 2, full composite 49.9 = 3). Deep-trace `glFinish` probes
+(`MORSE_TRACE=2`, `seg crtpass submit/exec`, `seg present` in
+`present_scene`) split the frame: scene-pass submission 6.1ms CPU,
+scene execution+resolve 7.8ms, tube/present pass 14.4ms GPU (read the
+1365x768 crt_target, write the 1280x720 framebuffer — the size delta
+is the logical-canvas expansion in `App::new`, a uniform x0.9375).
+GL_RENDERER is `VC4 V3D 2.1` (hardware; the DRM-ordering drop-in
+below is what keeps it off swrast). A/B exonerated the obvious
+suspects: `MORSE_NO_CRT` (tube shader ALU), `swap_interval=0`
+(vsync wait just moves into draw), windowed 1280x720 targets
+(31.8ms) — all land on the same ~33ms period. The bound is
+render-target traffic/resolve on VC4+FKMS at full fidelity, not
+scene work: the incremental composite already redraws only the
+tape/fuse delta (full redraw costs +16ms). Consequence for gating:
+a p95 frame gate at 33.4ms is unachievable by construction (the
+period quantizes); judge by median tick gap (<=33.4ms) plus the
+share of 3-period frames on cache redraws.
+
 - `pi/morse-xorg-wait-for-drm.conf` — systemd drop-in for
   `morse-xorg.service` (the unit file itself stays untouched):
   `After`/`Wants` `dev-dri-card0.device` + `dev-dri-renderD128.device`.
