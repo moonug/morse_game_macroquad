@@ -163,7 +163,18 @@ synthetic images and temporary threshold rows — run it after touching
 
 ## Builds
 
-Cross-builds for Pi 1/2 (32-bit), Pi 3/4/5 (64-bit) and RISC-V
-(VisionFive 2): `just build pi1|pi2|pi345|rv64`, `just build-all`,
-`just package <target>` — plus CI artifacts on every push and
-release assets on `v*` tags. See `docs/armv6-build.md`.
+Cross-builds go through `just` (needs `just`, `zig` and `rustup` on
+PATH). Target keys: `pi1` (Pi 1B), `pi2` (Pi 2), `pi345` (Pi 3/4/5
+64-bit), `rv64` (RISC-V VisionFive 2). The binary lands in
+`target/<triple>/release/morse-pi1`.
+
+| Recipe | What it does |
+|---|---|
+| `just` / `just build [target]` | Build one target (default `pi1`, the kiosk build) |
+| `just build-all` | Build all four board targets |
+| `just package [target]` | Build + `target/dist/morse-pi1-<target>-<version>.tar.xz` (+ sha256) |
+| `just test` | Host unit tests (`cargo test --lib --bins`) |
+| `just smoke [target]` | Screenshot smoke-run of a built binary (needs `xvfb-run` or `DISPLAY`; CI runs it in per-arch containers) |
+
+CI builds the same recipes on every push/PR (artifacts) and
+publishes release assets on `v*` tags. See `docs/armv6-build.md`.
