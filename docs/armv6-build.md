@@ -59,12 +59,10 @@ audio thread, which otherwise leaves the game silent for the session.
 
 ## Deploy and kiosk autostart
 
-The canonical kiosk deploy target is the Pi's wifi address
-`$MORSE_PI_USER@$MORSE_PI_HOST`; the ethernet address `$MORSE_PI_HOST` is the
-secondary/flaky path. The kiosk binary lives persistently at
-`/home/moonug/morse-pi1/morse-pi1`
-(`/tmp` is tmpfs and is wiped on reboot; a manual `/tmp/morse-pi1` run
-stays the dev flow). After the release build:
+Set `MORSE_PI_HOST` (required) and optionally `MORSE_PI_USER` (defaults to
+your login) to target the Pi. The kiosk binary lives persistently at
+`~/morse-pi1/morse-pi1` (`/tmp` is tmpfs and is wiped on reboot; a manual
+`/tmp/morse-pi1` run stays the dev flow). After the release build:
 
 ```sh
 tools/deploy_pi.sh            # rsync --partial to a temp name, mv into
@@ -142,6 +140,14 @@ dependency:
   misplaced picture. A bare `exec xterm` .xinitrc (the pre-openbox
   version) works but keeps the windowed 1024x768 picture.
 
+- `pi/morse-xorg-wait-for-drm.conf` — systemd drop-in for
+  `morse-xorg.service` (the unit file itself stays untouched):
+  `After`/`Wants` `dev-dri-card0.device` + `dev-dri-renderD128.device`.
+  Without it Xorg probes `/dev/dri/card0` before udev creates it,
+  falls back to fbdev ("Screen 0 is not DRI2 capable") and every GL
+  client degrades to swrast (~13s/frame at 1920x1080 — the "Xorg must
+  run with glamor" pitfall below, but caused by boot ordering).
+
 ### Frame budget on the Pi 1B (measured 2026-12-14)
 
 Steady Playing (incremental composite, fullscreen 1280x720): tick-gap
@@ -153,7 +159,7 @@ scene execution+resolve 7.8ms, tube/present pass 14.4ms GPU (read the
 1365x768 crt_target, write the 1280x720 framebuffer — the size delta
 is the logical-canvas expansion in `App::new`, a uniform x0.9375).
 GL_RENDERER is `VC4 V3D 2.1` (hardware; the DRM-ordering drop-in
-below is what keeps it off swrast). A/B exonerated the obvious
+above is what keeps it off swrast). A/B exonerated the obvious
 suspects: `MORSE_NO_CRT` (tube shader ALU), `swap_interval=0`
 (vsync wait just moves into draw), windowed 1280x720 targets
 (31.8ms) — all land on the same ~33ms period. The bound is
@@ -174,14 +180,6 @@ ETHER (same flag as the AS prosign), MUSIC (egg fanfare), SOUND
 (master gate). Persisted to `~/.local/share/morse-pi1/settings.json`
 on every toggle; missing/corrupt file falls back to all-on, and
 `MORSE_NO_CRT=1` seeds CRT off only when no file exists yet.
-
-- `pi/morse-xorg-wait-for-drm.conf` — systemd drop-in for
-  `morse-xorg.service` (the unit file itself stays untouched):
-  `After`/`Wants` `dev-dri-card0.device` + `dev-dri-renderD128.device`.
-  Without it Xorg probes `/dev/dri/card0` before udev creates it,
-  falls back to fbdev ("Screen 0 is not DRI2 capable") and every GL
-  client degrades to swrast (~13s/frame at 1920x1080 — the "Xorg must
-  run with glamor" pitfall above, but caused by boot ordering).
 
 Install on a fresh Pi:
 
@@ -213,12 +211,12 @@ touches the bridge or Xorg units.
 
 On the Pi, Xorg must run with glamor enabled (GPU). The stock
 `/usr/share/X11/xorg.conf.d/20-noglamor.conf` forces software rendering and
-drops the game to ~1 fps; with glamor on VC4 the menu renders at ~60 fps
-(static screens are cached into a render target) and playing/practice at
-~8 fps (full redraw every frame). `MORSE_NO_CACHE=1` disables the cache for
-A/B debugging. The cache is interactive-only: render-target blending happens
-in byte space vs the screen framebuffer's sRGB, which shifts alpha-blended
-pixels, so golden screenshots always use the direct path.
+drops the game to ~1 fps; with glamor on VC4 at 720p, static screens hit the
+render-target cache and steady Playing holds ~30 fps (see Frame budget above).
+`MORSE_NO_CACHE=1` disables the cache for A/B debugging. The cache is
+interactive-only: render-target blending happens in byte space vs the screen
+framebuffer's sRGB, which shifts alpha-blended pixels, so golden screenshots
+always use the direct path.
 
 ## Debugging on the Pi
 

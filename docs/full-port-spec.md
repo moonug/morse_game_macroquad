@@ -1,5 +1,5 @@
 ---
-status: in-progress
+status: done
 baseline: 3fea04896088b69bd3b5df8d62954090f1be3473
 target: Raspberry Pi 1B / arm1176jzf-s
 ---
@@ -51,21 +51,21 @@ reference screenshots at 1024x768 and wide 1280x720.
 
 ## Implementation tasks
 
-- [ ] Port Config, Morse table/prosigns, Rhythm, GameState, WordGenerator,
+- [x] Port Config, Morse table/prosigns, Rhythm, GameState, WordGenerator,
       HighScores, and GameController into focused Rust modules.
-- [ ] Add deterministic tests for ready key check, scoring, timers, adaptive
+- [x] Add deterministic tests for ready key check, scoring, timers, adaptive
       rhythm, telegram delivery, Koch/free/ear practice, and save schemas.
-- [ ] Build the character-grid renderer with reference font metrics, colors,
+- [x] Build the character-grid renderer with reference font metrics, colors,
       caching, and 1024x768 plus wide layouts.
-- [ ] Add a screenshot CLI and golden harness for static states and fixed
+- [x] Add a screenshot CLI and golden harness for static states and fixed
       animation frames.
-- [ ] Port all screens and overlays in reference draw order.
-- [ ] Port keyboard and UDP input, including prosign commands and long-press
+- [x] Port all screens and overlays in reference draw order.
+- [x] Port keyboard and UDP input, including prosign commands and long-press
       abort behavior.
-- [ ] Port audio generation/playback and recorded WAV assets.
-- [ ] Port saves and custom telegram loading without changing schemas.
-- [ ] Port CRT shader behavior, paper tape, QSL animation, and easter egg.
-- [ ] Cross-build for arm1176jzf-s, deploy to morse1, and record hardware
+- [x] Port audio generation/playback and recorded WAV assets.
+- [x] Port saves and custom telegram loading without changing schemas.
+- [x] Port CRT shader behavior, paper tape, QSL animation, and easter egg.
+- [x] Cross-build for arm1176jzf-s, deploy to Pi 1B, and record hardware
       metrics and key accuracy.
 
 ## Notes
