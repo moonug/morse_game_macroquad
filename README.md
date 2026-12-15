@@ -1,7 +1,8 @@
 # Morse BBS Macroquad port
 
-Rust/Macroquad port of Morse BBS for Raspberry Pi 1B (plus Pi 2/3/4/5 and
-RISC-V builds), using Godot commit `3fea04896088b69bd3b5df8d62954090f1be3473`
+Rust/Macroquad port of [Morse BBS (`woohung/morse_game_godot`)](https://github.com/woohung/morse_game_godot)
+for Raspberry Pi 1B (plus Pi 2/3/4/5 and RISC-V builds), using Godot commit
+[`3fea048`](https://github.com/woohung/morse_game_godot/commit/3fea04896088b69bd3b5df8d62954090f1be3473)
 as the behavior and visual reference.
 
 All game screens (main menu, difficulty, nickname, ready, playing, practice,
