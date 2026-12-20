@@ -92,6 +92,12 @@ pub const HISTORIC_TRAFFIC: [(&str, &str, &str); 18] = [
     ("1985", "DOC BROWN", "GREAT SCOTT 88 MPH OUTATIME"),
 ];
 
+/// Festive distant-station traffic enabled while `Theme::NewYear` is active.
+pub const NEW_YEAR_TRAFFIC: [(&str, &str, &str); 2] = [
+    ("2027", "NORTH POLE RELAY", "CQ CQ HAPPY NEW YEAR 2027"),
+    ("2027", "ARCTIC WEATHER STN", "SNOW FALLING 73 TO ALL"),
+];
+
 fn db(db: f64) -> f32 {
     10f64.powf(db / 20.0) as f32
 }
@@ -149,6 +155,7 @@ pub struct EtherLine<'a> {
 /// dial. Owned by App; updated once per frame in App::tick.
 pub struct Ether {
     pub enabled: bool,
+    festive: bool,
     phrases: Vec<StationPhrase>,
     stations: [Station; 2],
     receptions: VecDeque<Reception>,
@@ -170,6 +177,7 @@ impl Ether {
     pub fn new(phrases: Vec<StationPhrase>, now: f64, enabled: bool) -> Self {
         let mut ether = Self {
             enabled,
+            festive: false,
             phrases,
             stations: [
                 Station {
@@ -242,6 +250,34 @@ impl Ether {
         }
     }
 
+    /// Enable or disable festive distant-station traffic. When turned on
+    /// while idle, nudges station 0 to transmit shortly so the player hears
+    /// and sees the holiday station on the teleprinter paper. When turned off,
+    /// stops any currently sounding festive phrase.
+    pub fn set_festive(&mut self, on: bool, now: f64) {
+        if self.festive == on {
+            return;
+        }
+        self.festive = on;
+        if on {
+            if !self.phrases.is_empty() && self.stations.iter().all(|s| now >= s.until) {
+                self.stations[0].next = self.stations[0].next.min(now + 1.0);
+            }
+            return;
+        }
+        for station in &mut self.stations {
+            if now < station.until
+                && self
+                    .phrases
+                    .get(station.phrase)
+                    .is_some_and(|p| p.festive)
+            {
+                stop_sound(&self.phrases[station.phrase].sound);
+                station.until = now;
+            }
+        }
+    }
+
     /// Port of Radio._process: QSB glow, station scheduling, then (menu
     /// only, sampled at S_METER_HZ like Main._update_s_meter) the S-meter
     /// and the dial retune. `ducked` is PLAYING/PRACTICE (ETHER_DUCK_DB);
@@ -303,7 +339,9 @@ impl Ether {
     /// Port of Radio._transmit: pick a phrase from the pre-rendered pool
     /// (never the same twice), random level, play it, log the reception.
     fn transmit(&mut self, i: usize, now: f64, ducked: bool, egg_active: bool, trace: bool) {
-        let Some(pick) = pick_phrase_index(self.phrases.len(), self.last_phrase, &mut self.rng)
+        let flags: Vec<bool> = self.phrases.iter().map(|p| p.festive).collect();
+        let Some(pick) =
+            pick_festive_phrase_index(&flags, self.festive, self.last_phrase, &mut self.rng)
         else {
             return;
         };
@@ -525,9 +563,52 @@ fn pick_phrase_index(len: usize, last: i32, rng: &mut Rng) -> Option<usize> {
     }
 }
 
+fn pick_festive_phrase_index(
+    flags: &[bool],
+    festive: bool,
+    last: i32,
+    rng: &mut Rng,
+) -> Option<usize> {
+    if flags.is_empty() {
+        return None;
+    }
+    let pick_from = |pool: &[usize], rng: &mut Rng| -> Option<usize> {
+        if pool.is_empty() {
+            return None;
+        }
+        if pool.len() == 1 {
+            return Some(pool[0]);
+        }
+        loop {
+            let candidate = pool[rng.index(pool.len())];
+            if candidate as i32 != last {
+                return Some(candidate);
+            }
+        }
+    };
+    if !festive {
+        let classic: Vec<usize> = flags
+            .iter()
+            .enumerate()
+            .filter_map(|(i, &f)| (!f).then_some(i))
+            .collect();
+        return pick_from(&classic, rng);
+    }
+    let holiday: Vec<usize> = flags
+        .iter()
+        .enumerate()
+        .filter_map(|(i, &f)| f.then_some(i))
+        .collect();
+    if !holiday.is_empty() && rng.chance(0.6) {
+        return pick_from(&holiday, rng);
+    }
+    pick_phrase_index(flags.len(), last, rng)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::words::valid_telegram_text;
 
     #[test]
     fn pick_phrase_index_handles_empty_singleton_and_repeat_avoidance() {
@@ -537,5 +618,26 @@ mod tests {
         for _ in 0..32 {
             assert_eq!(pick_phrase_index(2, 0, &mut rng), Some(1));
         }
+    }
+
+    #[test]
+    fn festive_traffic_is_encodable_and_filtered_when_classic() {
+        for (_, _, text) in NEW_YEAR_TRAFFIC {
+            assert!(valid_telegram_text(text), "{text}");
+        }
+        let flags = [false, false, true, true];
+        let mut rng = Rng::new(42);
+        for _ in 0..64 {
+            let idx = pick_festive_phrase_index(&flags, false, -1, &mut rng).unwrap();
+            assert!(!flags[idx], "classic mode picked festive phrase {idx}");
+        }
+        let mut saw_festive = false;
+        for _ in 0..64 {
+            let idx = pick_festive_phrase_index(&flags, true, -1, &mut rng).unwrap();
+            if flags[idx] {
+                saw_festive = true;
+            }
+        }
+        assert!(saw_festive, "festive mode never picked a festive phrase");
     }
 }

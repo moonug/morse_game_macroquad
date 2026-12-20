@@ -169,6 +169,7 @@ pub struct StationPhrase {
     pub seconds: f64,
     pub keying: Vec<(f64, f64)>,
     pub marks: Vec<(f64, String)>,
+    pub festive: bool,
 }
 
 /// One second of sine, a whole number of cycles for an integer frequency, so
@@ -356,6 +357,55 @@ fn noise_loop_wav(seconds: f64) -> Vec<u8> {
     wav(data)
 }
 
+/// Short music-box Jingle Bells motif played when the New Year theme turns on.
+/// Pre-rendered during `AudioInit::step` so toggling never stalls the Pi 1B.
+fn jingle_bells_wav() -> Vec<u8> {
+    // (frequency Hz, duration in beats): E5 E5 E5 | E5 E5 E5 | E5 G5 C5 D5 E5
+    const BPM: f64 = 150.0;
+    const BEAT: f64 = 60.0 / BPM;
+    const NOTES: [(f64, f64); 11] = [
+        (659.25, 0.5),
+        (659.25, 0.5),
+        (659.25, 1.0),
+        (659.25, 0.5),
+        (659.25, 0.5),
+        (659.25, 1.0),
+        (659.25, 0.5),
+        (783.99, 0.5),
+        (523.25, 0.75),
+        (587.33, 0.25),
+        (659.25, 2.0),
+    ];
+    let attack = RATE as f64 * 0.004;
+    let total_samples: usize = NOTES
+        .iter()
+        .map(|(_, beats)| (beats * BEAT * RATE as f64) as usize)
+        .sum();
+    let mut data = Vec::with_capacity(total_samples * 2);
+    for (freq, beats) in NOTES {
+        let len = (beats * BEAT * RATE as f64) as usize;
+        let gap = ((RATE as f64 * 0.025) as usize).min(len / 5);
+        let note_len = len.saturating_sub(gap);
+        for i in 0..note_len {
+            let t = i as f64 / RATE as f64;
+            let env_in = if (i as f64) < attack {
+                i as f64 / attack
+            } else {
+                1.0
+            };
+            let env = env_in * (-t * (4.5 / (beats * BEAT).max(0.25))).exp();
+            let fundamental = (std::f64::consts::TAU * freq * t).sin();
+            let harmonic2 = 0.28 * (std::f64::consts::TAU * freq * 2.0 * t).sin();
+            let harmonic3 = 0.12 * (std::f64::consts::TAU * freq * 3.0 * t).sin();
+            let sample =
+                ((fundamental + harmonic2 + harmonic3) / 1.4 * env).clamp(-1.0, 1.0) * 20000.0;
+            data.extend_from_slice(&(sample as i16).to_le_bytes());
+        }
+        data.resize(data.len() + gap * 2, 0);
+    }
+    wav(data)
+}
+
 pub struct Audio {
     sidetone: Sound,
     hiss: Sound,
@@ -368,6 +418,7 @@ pub struct Audio {
     crt_on: Sound,
     crt_off: Sound,
     egg_music: Sound,
+    new_year_jingle: Sound,
     stamp: Sound,
     pen: Sound,
     paper_in: Sound,
@@ -404,6 +455,7 @@ enum CoreSlot {
     CrtOn,
     CrtOff,
     EggMusic,
+    NewYearJingle,
     Stamp,
     Pen,
     PaperIn,
@@ -426,6 +478,7 @@ impl CoreSlot {
             Self::CrtOn => "crt_on",
             Self::CrtOff => "crt_off",
             Self::EggMusic => "egg_music",
+            Self::NewYearJingle => "new_year_jingle",
             Self::Stamp => "stamp",
             Self::Pen => "pen",
             Self::PaperIn => "paper_in",
@@ -441,7 +494,7 @@ impl CoreSlot {
     }
 }
 
-const CORE_SLOTS: [CoreSlot; 18] = [
+const CORE_SLOTS: [CoreSlot; 19] = [
     CoreSlot::Sidetone,
     CoreSlot::Hiss,
     CoreSlot::TapeIn,
@@ -451,6 +504,7 @@ const CORE_SLOTS: [CoreSlot; 18] = [
     CoreSlot::CrtOn,
     CoreSlot::CrtOff,
     CoreSlot::EggMusic,
+    CoreSlot::NewYearJingle,
     CoreSlot::Stamp,
     CoreSlot::Pen,
     CoreSlot::PaperIn,
@@ -462,8 +516,8 @@ const CORE_SLOTS: [CoreSlot; 18] = [
     CoreSlot::Sample("CQD"),
 ];
 
-const STATION_NAMES: [&str; STATION_PHRASE_COUNT] =
-    ["stn0", "stn1", "stn2", "stn3", "stn4", "stn5"];
+const STATION_NAMES: [&str; STATION_PHRASE_COUNT + 2] =
+    ["stn0", "stn1", "stn2", "stn3", "stn4", "stn5", "ny0", "ny1"];
 
 #[derive(Default)]
 struct AudioBuilder {
@@ -476,6 +530,7 @@ struct AudioBuilder {
     crt_on: Option<Sound>,
     crt_off: Option<Sound>,
     egg_music: Option<Sound>,
+    new_year_jingle: Option<Sound>,
     stamp: Option<Sound>,
     pen: Option<Sound>,
     paper_in: Option<Sound>,
@@ -498,6 +553,7 @@ impl AudioBuilder {
             CoreSlot::CrtOn => self.crt_on = Some(sound),
             CoreSlot::CrtOff => self.crt_off = Some(sound),
             CoreSlot::EggMusic => self.egg_music = Some(sound),
+            CoreSlot::NewYearJingle => self.new_year_jingle = Some(sound),
             CoreSlot::Stamp => self.stamp = Some(sound),
             CoreSlot::Pen => self.pen = Some(sound),
             CoreSlot::PaperIn => self.paper_in = Some(sound),
@@ -524,6 +580,7 @@ impl AudioBuilder {
             crt_on: self.crt_on?,
             crt_off: self.crt_off?,
             egg_music: self.egg_music?,
+            new_year_jingle: self.new_year_jingle?,
             stamp: self.stamp?,
             pen: self.pen?,
             paper_in: self.paper_in?,
@@ -559,9 +616,9 @@ pub struct AudioInit {
     builder: AudioBuilder,
     /// Steps taken so far (indexes plan, then station_picks).
     steps: usize,
-    /// The station pool's picks: (HISTORIC_TRAFFIC index, wpm, freq),
+    /// The station pool's picks: (festive, table index, wpm, freq),
     /// chosen once at construction like Radio._transmit's random picks.
-    station_picks: Vec<(usize, f64, f64)>,
+    station_picks: Vec<(bool, usize, f64, f64)>,
     station_phrases: Vec<StationPhrase>,
     started: f64,
 }
@@ -597,10 +654,25 @@ impl AudioInit {
             let k = i + rng.index(indices.len() - i);
             indices.swap(i, k);
         }
-        let station_picks = indices[..STATION_PHRASE_COUNT]
+        let mut station_picks: Vec<(bool, usize, f64, f64)> = indices[..STATION_PHRASE_COUNT]
             .iter()
-            .map(|&index| (index, 14.0 + rng.f64() * 8.0, ether::station_freq(&mut rng)))
+            .map(|&index| {
+                (
+                    false,
+                    index,
+                    14.0 + rng.f64() * 8.0,
+                    ether::station_freq(&mut rng),
+                )
+            })
             .collect();
+        for index in 0..ether::NEW_YEAR_TRAFFIC.len() {
+            station_picks.push((
+                true,
+                index,
+                14.0 + rng.f64() * 5.0,
+                ether::station_freq(&mut rng),
+            ));
+        }
         Self {
             plan: core_load_plan(),
             builder: AudioBuilder::default(),
@@ -632,8 +704,12 @@ impl AudioInit {
             // see the AudioInit lesson). Keying/marks come from the same
             // timing as the WAV so the dial and the paper track the audio.
             let stn_i = i - core_count;
-            let (index, wpm, freq) = self.station_picks[stn_i];
-            let (year, source, text) = ether::HISTORIC_TRAFFIC[index];
+            let (festive, index, wpm, freq) = self.station_picks[stn_i];
+            let (year, source, text) = if festive {
+                ether::NEW_YEAR_TRAFFIC[index]
+            } else {
+                ether::HISTORIC_TRAFFIC[index]
+            };
             let keying = cw_keying(text, wpm);
             let marks = cw_marks(text, wpm);
             let bytes = render_cw_wav(text, wpm, freq);
@@ -650,6 +726,7 @@ impl AudioInit {
                 seconds,
                 keying,
                 marks,
+                festive,
             });
             return AudioStep::Loaded(i, STATION_NAMES[stn_i]);
         }
@@ -674,6 +751,7 @@ impl AudioInit {
             CoreSlot::EggMusic => {
                 load_sound_from_bytes(include_bytes!("../assets/sounds/egg_fanfare.wav")).await
             }
+            CoreSlot::NewYearJingle => load_sound_from_bytes(&jingle_bells_wav()).await,
             CoreSlot::Stamp => load_sound_from_bytes(&stamp_wav()).await,
             // The signature is the same every time, so the scratch is
             // rendered once at startup (Radio renders it on first use).
@@ -861,6 +939,36 @@ impl Audio {
         stop_sound(&self.egg_music);
     }
 
+    pub fn new_year_jingle_start(&self) {
+        if !self.audible() || !self.music_on.get() {
+            return;
+        }
+        play_sound(
+            &self.new_year_jingle,
+            PlaySoundParams {
+                looped: false,
+                volume: db(-6.0),
+            },
+        );
+    }
+
+    pub fn new_year_jingle_stop(&self) {
+        stop_sound(&self.new_year_jingle);
+    }
+
+    pub fn bell(&self) {
+        if !self.audible() {
+            return;
+        }
+        play_sound(
+            &self.bell,
+            PlaySoundParams {
+                looped: false,
+                volume: db(-8.0),
+            },
+        );
+    }
+
     /// Settings gates (the P screen). `sound_on` is the master gate
     /// checked by every play path below.
     pub fn set_sidetone_on(&self, on: bool) {
@@ -1029,5 +1137,21 @@ mod tests {
         }
         assert_eq!(practice_count, GameController::KOCH_ORDER.len());
         assert_eq!(qrt_count, 1);
+    }
+
+    #[test]
+    fn jingle_bells_wav_is_valid_and_audible() {
+        let bytes = jingle_bells_wav();
+        assert_eq!(&bytes[0..4], b"RIFF");
+        assert_eq!(&bytes[8..12], b"WAVE");
+        let data_len = u32::from_le_bytes(bytes[40..44].try_into().unwrap()) as usize;
+        let seconds = data_len as f64 / (RATE as f64 * 2.0);
+        assert!((2.0..=6.0).contains(&seconds), "unexpected duration: {seconds}");
+        let peak = bytes[44..]
+            .chunks_exact(2)
+            .map(|c| i16::from_le_bytes([c[0], c[1]]).unsigned_abs())
+            .max()
+            .unwrap_or(0);
+        assert!(peak > 5000 && peak <= 30000, "unexpected peak: {peak}");
     }
 }

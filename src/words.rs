@@ -201,8 +201,47 @@ pub const HISTORIC_TRAFFIC: &[(&str, &str, &str)] = &[
     ("1985", "DOC BROWN", "GREAT SCOTT 88 MPH OUTATIME"),
 ];
 
+pub const NEW_YEAR_EASY_WORDS: &[&str] = &[
+    "SNOW", "GIFT", "STAR", "TREE", "BELL", "PINE", "COLD", "ICE", "NOEL", "WISH", "GLOW", "WARM",
+    "JOY", "YULE", "HOHO", "2027",
+];
+
+pub const NEW_YEAR_HARD_WORDS: &[&str] = &[
+    "FROST", "WINTER", "MERRY", "SLEIGH", "CANDLE", "HOLLY", "CHIME", "CHEER", "SPARK", "COCOA",
+    "CAROL", "TINSEL",
+];
+
+pub const NEW_YEAR_TELEGRAMS: [(&str, &str, &str); 3] = [
+    (
+        "2027",
+        "NORTH POLE RELAY",
+        "CQ CQ HAPPY NEW YEAR 2027 DE NP0X",
+    ),
+    (
+        "2027",
+        "ARCTIC WEATHER STN",
+        "HEAVY SNOW CLEAR SKIES 73 TO ALL",
+    ),
+    (
+        "2027",
+        "SANTA DISPATCH",
+        "SLEIGH AIRBORNE ON COURSE. HO HO HO",
+    ),
+];
+
 pub fn historic_telegrams() -> Vec<Telegram> {
     HISTORIC_TRAFFIC
+        .iter()
+        .map(|(year, source, text)| Telegram {
+            year: (*year).to_string(),
+            source: (*source).to_string(),
+            text: (*text).to_string(),
+        })
+        .collect()
+}
+
+pub fn new_year_telegrams() -> Vec<Telegram> {
+    NEW_YEAR_TELEGRAMS
         .iter()
         .map(|(year, source, text)| Telegram {
             year: (*year).to_string(),
@@ -233,12 +272,15 @@ pub struct WordGenerator {
     custom_telegrams: Vec<Telegram>,
     featured_ids: HashSet<String>,
     telegrams_used: Vec<Telegram>,
+    festive: bool,
 }
 
 impl WordGenerator {
     pub const LONGER_CHANCE: f64 = 0.5;
     pub const FEATURED_CHANCE: f64 = 1.0 / 3.0;
     pub const UNCOLLECTED_CHANCE: f64 = 0.75;
+    pub const FESTIVE_WORD_CHANCE: f64 = 0.4;
+    pub const FESTIVE_TELEGRAM_CHANCE: f64 = 0.65;
 
     pub fn new() -> Self {
         let all: Vec<String> = EASY_WORDS
@@ -272,7 +314,20 @@ impl WordGenerator {
             custom_telegrams: Vec::new(),
             featured_ids: HashSet::new(),
             telegrams_used: Vec::new(),
+            festive: false,
         }
+    }
+
+    pub fn set_festive(&mut self, on: bool) {
+        if self.festive != on {
+            self.festive = on;
+            self.used_words.clear();
+            self.telegrams_used.clear();
+        }
+    }
+
+    pub fn is_festive(&self) -> bool {
+        self.festive
     }
 
     pub fn set_difficulty(&mut self, difficulty: &str) {
@@ -288,7 +343,21 @@ impl WordGenerator {
     }
 
     pub fn get_random_word(&mut self, rng: &mut Rng) -> String {
-        let list = if self.difficulty == "easy"
+        let festive_pool: Option<Vec<String>> = if self.festive
+            && rng.chance(Self::FESTIVE_WORD_CHANCE)
+        {
+            let slice = if self.difficulty == "easy" {
+                NEW_YEAR_EASY_WORDS
+            } else {
+                NEW_YEAR_HARD_WORDS
+            };
+            Some(slice.iter().map(|w| (*w).to_string()).collect())
+        } else {
+            None
+        };
+        let list = if let Some(ref pool) = festive_pool {
+            pool
+        } else if self.difficulty == "easy"
             && self.novice_level > 0
             && rng.chance(Self::LONGER_CHANCE)
         {
@@ -362,7 +431,13 @@ impl WordGenerator {
     }
 
     pub fn telegram_count(&self) -> usize {
-        HISTORIC_TRAFFIC.len() + self.custom_telegrams.len()
+        HISTORIC_TRAFFIC.len()
+            + self.custom_telegrams.len()
+            + if self.festive {
+                NEW_YEAR_TELEGRAMS.len()
+            } else {
+                0
+            }
     }
 
     pub fn collected_telegram_count(&self, scores: &HighScores, nickname: &str) -> usize {
@@ -380,6 +455,9 @@ impl WordGenerator {
 
     fn all_telegrams(&self) -> Vec<Telegram> {
         let mut all = historic_telegrams();
+        if self.festive {
+            all.extend(new_year_telegrams());
+        }
         all.extend(self.custom_telegrams.iter().cloned());
         all
     }
@@ -395,12 +473,24 @@ impl WordGenerator {
             self.telegrams_used.clear();
             pool = all;
         }
+        let festive_ids: HashSet<String> = if self.festive {
+            new_year_telegrams().into_iter().map(|t| t.id()).collect()
+        } else {
+            HashSet::new()
+        };
+        let festive_pool: Vec<Telegram> = pool
+            .iter()
+            .filter(|telegram| festive_ids.contains(&telegram.id()))
+            .cloned()
+            .collect();
         let featured: Vec<Telegram> = pool
             .iter()
             .filter(|telegram| self.featured_ids.contains(&telegram.id()))
             .cloned()
             .collect();
-        let telegram = if !featured.is_empty() && rng.chance(Self::FEATURED_CHANCE) {
+        let telegram = if !festive_pool.is_empty() && rng.chance(Self::FESTIVE_TELEGRAM_CHANCE) {
+            festive_pool[rng.index(festive_pool.len())].clone()
+        } else if !featured.is_empty() && rng.chance(Self::FEATURED_CHANCE) {
             featured[rng.index(featured.len())].clone()
         } else {
             let have = scores.archive_of(nickname);
@@ -504,5 +594,35 @@ mod tests {
                 recent.remove(0);
             }
         }
+    }
+
+    #[test]
+    fn new_year_content_is_encodable_and_gated() {
+        for telegram in new_year_telegrams() {
+            assert!(valid_telegram_text(&telegram.text), "{}", telegram.text);
+        }
+        for word in NEW_YEAR_EASY_WORDS {
+            assert!(word.len() <= 4, "easy word too long: {word}");
+            assert!(
+                word.chars().all(|ch| morse::encode_char(ch).is_some()),
+                "unencodable: {word}"
+            );
+        }
+        for word in NEW_YEAR_HARD_WORDS {
+            assert!(word.len() <= 6, "hard word too long: {word}");
+            assert!(
+                word.chars().all(|ch| morse::encode_char(ch).is_some()),
+                "unencodable: {word}"
+            );
+        }
+        let mut words = WordGenerator::new();
+        assert_eq!(words.telegram_count(), HISTORIC_TRAFFIC.len());
+        words.set_festive(true);
+        assert_eq!(
+            words.telegram_count(),
+            HISTORIC_TRAFFIC.len() + NEW_YEAR_TELEGRAMS.len()
+        );
+        words.set_festive(false);
+        assert_eq!(words.telegram_count(), HISTORIC_TRAFFIC.len());
     }
 }

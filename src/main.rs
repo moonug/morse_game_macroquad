@@ -18,6 +18,7 @@ use morse_pi1::settings::Settings;
 use morse_pi1::signature;
 use morse_pi1::state::{GameState, State, TransmissionEntry};
 use morse_pi1::tape::PaperTape;
+use morse_pi1::theme::{Theme, GARLAND_PHASE_SECONDS, NEW_YEAR_CODES};
 use morse_pi1::words::WordGenerator;
 use std::time::{Duration, Instant};
 
@@ -40,6 +41,8 @@ struct Args {
     /// Interactive only: dump presented frames as PNGs into this dir
     /// (demo GIF/MP4 capture; see tools/record_demo.py).
     record_frames: Option<String>,
+    /// Screenshot/dev flag: start with `classic` (default) or `newyear` theme.
+    theme: Theme,
 }
 
 struct App {
@@ -125,6 +128,8 @@ struct App {
     /// Last minute seen by the composite: one extra composite on the flip
     /// so the status-bar clock (composite-only) stays current.
     clock_min_prev: i64,
+    /// Last garland blink phase seen by the composite (New Year theme only).
+    garland_phase_prev: u8,
     /// Wall-clock anchors for the trace heartbeat and stall detector: a
     /// main-loop stall (the 2026-12-08 freeze produced a 72-minute frame
     /// gap with zero log output) becomes visible in the journal.
@@ -204,6 +209,7 @@ fn parse_args() -> Args {
         seed_menu_morse: None,
         tape_phase: None,
         record_frames: None,
+        theme: Theme::Classic,
     };
     let mut iter = std::env::args().skip(1);
     while let Some(arg) = iter.next() {
@@ -253,6 +259,14 @@ fn parse_args() -> Args {
                     eprintln!("--seed-menu-morse requires a 'decoded|sequence' value");
                     std::process::exit(2);
                 }
+            }
+            "--theme" => {
+                let value = iter.next().unwrap_or_default();
+                let Some(theme) = Theme::parse(&value) else {
+                    eprintln!("--theme expects 'classic' or 'newyear', got '{value}'");
+                    std::process::exit(2);
+                };
+                args.theme = theme;
             }
             _ => {}
         }
@@ -644,11 +658,20 @@ impl App {
         }
         let mut renderer =
             Renderer::new(font, paper, tape, wordmark, qr, width as f32, height as f32);
+        renderer.theme = args.theme;
+        if args.theme.is_new_year() {
+            words.set_festive(true);
+        }
         // The panel base caches into a render target only where the scene
         // already goes through one (the kiosk's cache+CRT composite and
         // --screenshot-crt); the flat golden path draws it directly so
         // alpha-blended pixels keep blending in sRGB, as the references.
         renderer.ether_panel_cached = args.interactive || args.screenshot_crt;
+        let mut ether =
+            Ether::new(Vec::new(), get_time() as f64, args.interactive && settings.ether);
+        if args.theme.is_new_year() {
+            ether.set_festive(true, get_time() as f64);
+        }
         Self {
             renderer,
             state,
@@ -694,11 +717,12 @@ impl App {
             // reference capture harness (radio.enable_ether = false,
             // rx_glow = 0), so the main goldens stay deterministic; the
             // phrase pool arrives with audio init in interactive runs.
-            ether: Ether::new(Vec::new(), get_time() as f64, args.interactive && settings.ether),
+            ether,
             ether_key: String::new(),
             ether_prev: false,
             menu_sel_prev: usize::MAX,
             clock_min_prev: -1,
+            garland_phase_prev: u8::MAX,
             tape_phase: args.tape_phase,
             last_tick_at: Instant::now(),
             last_heartbeat_at: Instant::now(),
@@ -1541,8 +1565,11 @@ impl App {
                 3 => {
                     if let Some(audio) = &self.audio {
                         audio.set_music_on(on);
-                        if !on && self.egg.is_playing() {
-                            audio.egg_stop();
+                        if !on {
+                            if self.egg.is_playing() {
+                                audio.egg_stop();
+                            }
+                            audio.new_year_jingle_stop();
                         }
                     }
                 }
@@ -1552,6 +1579,7 @@ impl App {
                         if !on {
                             audio.set_key(false);
                             audio.stop_cw();
+                            audio.new_year_jingle_stop();
                         }
                     }
                 }
@@ -1570,6 +1598,27 @@ impl App {
                 if self.settings.value(row) { "on" } else { "off" },
                 now
             );
+        }
+    }
+
+    fn toggle_theme(&mut self, now: f64) {
+        self.renderer.theme = self.renderer.theme.toggle();
+        let on = self.renderer.theme.is_new_year();
+        self.words.set_festive(on);
+        self.ether.set_festive(on, now);
+        self.composite_dirty = true;
+        self.live_keys.clear();
+        self.garland_phase_prev = u8::MAX;
+        if let Some(audio) = &self.audio {
+            if on {
+                audio.new_year_jingle_start();
+            } else {
+                audio.new_year_jingle_stop();
+                audio.bell();
+            }
+        }
+        if self.trace {
+            eprintln!("trace: theme {} at {now:.2}", self.renderer.theme.as_str());
         }
     }
 
@@ -1677,8 +1726,17 @@ impl App {
                         self.menu_last_element = -1.0;
                         self.egg.play(code, now);
                         if let Some(audio) = &self.audio {
+                            audio.new_year_jingle_stop();
                             audio.egg_start();
                         }
+                        return;
+                    }
+                }
+                for code in NEW_YEAR_CODES {
+                    if self.menu_decoded.ends_with(code) {
+                        self.menu_decoded.clear();
+                        self.menu_last_element = -1.0;
+                        self.toggle_theme(now);
                         return;
                     }
                 }
@@ -1938,9 +1996,9 @@ impl App {
                 self.tape.label(
                     letter,
                     if *correct {
-                        config::colors::CORRECT
+                        self.renderer.palette().correct
                     } else {
-                        config::colors::WRONG
+                        self.renderer.palette().wrong
                     },
                     now,
                 );
@@ -1996,8 +2054,12 @@ impl App {
             &self.renderer.status_clock_text(),
         )?;
         Some(format!(
-            "{:?}:{}x{}:{}",
-            key_state, self.renderer.width as i32, self.renderer.height as i32, fields
+            "{}:{:?}:{}x{}:{}",
+            self.renderer.theme.as_str(),
+            key_state,
+            self.renderer.width as i32,
+            self.renderer.height as i32,
+            fields
         ))
     }
 
@@ -2300,6 +2362,10 @@ impl App {
                 let clock_min = (get_time() / 60.0) as i64;
                 let clock_tick = clock_min != self.clock_min_prev;
                 self.clock_min_prev = clock_min;
+                let g_phase = garland_phase(now);
+                let garland_tick =
+                    self.renderer.theme.is_new_year() && g_phase != self.garland_phase_prev;
+                self.garland_phase_prev = g_phase;
                 let dynamic = matches!(
                     self.state.current_state,
                     State::Playing
@@ -2315,6 +2381,7 @@ impl App {
                     || self.ether_prev
                     || menu_sel_changed
                     || clock_tick
+                    || garland_tick
                     || (tape_visible && (tape_active || self.tape_prev));
                 self.menu_morse_prev = morse_active;
                 self.ether_prev = ether_active;
@@ -2354,7 +2421,8 @@ impl App {
                             let counters = self.renderer.practice_counters_text(&self.state);
                             if self.region_changed("pr.counters", &counters) {
                                 self.blit_cache_rect(self.renderer.practice_counters_rect());
-                                self.renderer.draw_row(3, &counters, config::colors::TEXT);
+                                self.renderer
+                                    .draw_row(3, &counters, self.renderer.palette().text);
                             }
                             let letter = format!(
                                 "{}|{}|{}|{}",
@@ -2589,6 +2657,13 @@ impl App {
                             self.blit_cache_rect(self.renderer.status_clock_rect());
                             self.renderer.draw_status_clock();
                         }
+                        if self.renderer.theme.is_new_year() {
+                            let phase = garland_phase(now);
+                            if self.region_changed("ny.garland", &phase.to_string()) {
+                                self.blit_cache_rect(self.renderer.garland_rect());
+                                self.renderer.draw_garland(phase);
+                            }
+                        }
                         let texture = self.crt_target.texture.clone();
                         self.present_scene(&texture, crt_on);
                         return;
@@ -2720,6 +2795,9 @@ impl App {
                     self.renderer.draw_status_leds(tx, rx);
                 }
                 self.renderer.draw_status_clock();
+                if self.renderer.theme.is_new_year() {
+                    self.renderer.draw_garland(garland_phase(now));
+                }
                 // The full composite laid down every region: the next
                 // frame goes incremental and re-keys every region (one
                 // idempotent re-redraw, then steady state).
@@ -2927,6 +3005,9 @@ impl App {
                     self.renderer
                         .draw_status_leds(self.key_down_since.is_some(), self.ether.rx_active(now));
                     self.renderer.draw_status_clock();
+                    if self.renderer.theme.is_new_year() {
+                        self.renderer.draw_garland(garland_phase(now));
+                    }
                 }
             }
             self.draw_tape_live(get_time() as f64);
@@ -2968,6 +3049,9 @@ impl App {
         }
         self.draw_tape_live(get_time() as f64);
         self.renderer.draw_status_clock();
+        if self.renderer.theme.is_new_year() && self.screen != "main" {
+            self.renderer.draw_garland(0);
+        }
     }
 
     fn draw_shift_end(&self) {
@@ -3063,6 +3147,10 @@ fn cache_fields(
             Some(format!("{}:{}:{date} {minute}", s.returning, s.nickname))
         }
     }
+}
+
+fn garland_phase(now: f64) -> u8 {
+    ((now / GARLAND_PHASE_SECONDS).floor() as u64 % 2) as u8
 }
 
 fn is_key_command_screen(state: State) -> bool {

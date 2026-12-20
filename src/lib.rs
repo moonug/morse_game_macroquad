@@ -16,4 +16,5 @@ pub mod settings;
 pub mod signature;
 pub mod state;
 pub mod tape;
+pub mod theme;
 pub mod words;

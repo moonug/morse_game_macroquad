@@ -325,6 +325,7 @@ pub struct Renderer {
     /// shift alpha-blended panel pixels against the sRGB references).
     /// Set by App once it knows the draw path.
     pub ether_panel_cached: bool,
+    pub theme: crate::theme::Theme,
     pub offset_x: f32,
     pub offset_y: f32,
 }
@@ -456,6 +457,7 @@ impl Renderer {
             ether_paper_rt: render_target(2, 2),
             ether_paper_key: std::cell::Cell::new(String::new()),
             ether_panel_cached: false,
+            theme: crate::theme::Theme::Classic,
             egg_profile: EggProfile {
                 blank: crate::config::env_flag("MORSE_EGG_BLANK"),
                 no_neon: crate::config::env_flag("MORSE_EGG_NO_NEON"),
@@ -487,6 +489,192 @@ impl Renderer {
         );
         self.ether_paper_rt.texture.set_filter(FilterMode::Nearest);
         self.ether_paper_key.set(String::new());
+    }
+
+    pub fn palette(&self) -> &'static crate::theme::Palette {
+        crate::theme::palette(self.theme)
+    }
+
+    pub fn garland_rect(&self) -> Rect {
+        Rect::new(
+            self.offset_x + self.char_w,
+            self.offset_y,
+            (self.cols - 2) as f32 * self.char_w,
+            self.char_h,
+        )
+    }
+
+    /// Alternating bulb garland along the top frame border (row 0).
+    /// Drawn in a single small strip at ~1.5 Hz in the incremental composite.
+    pub fn draw_garland(&self, phase: u8) {
+        let rect = self.garland_rect();
+        let start_x = rect.x + 12.0;
+        let end_x = rect.x + rect.w - 12.0;
+        let step = 42.0;
+        let wire_y = rect.y + self.char_h * 0.42;
+        let mut x = start_x;
+        let mut idx = 0usize;
+        while x + step <= end_x {
+            let sag = if (idx & 1) == 0 { 5.0 } else { 3.5 };
+            draw_line(
+                x,
+                wire_y,
+                x + step * 0.5,
+                wire_y + sag,
+                1.5,
+                rgba(crate::theme::GARLAND_WIRE),
+            );
+            draw_line(
+                x + step * 0.5,
+                wire_y + sag,
+                x + step,
+                wire_y,
+                1.5,
+                rgba(crate::theme::GARLAND_WIRE),
+            );
+            let bulb_x = x + step * 0.5;
+            let bulb_y = wire_y + sag + 3.0;
+            let base = crate::theme::GARLAND_BULBS[idx % crate::theme::GARLAND_BULBS.len()];
+            let lit = (idx as u8 % 2) == (phase % 2);
+            if lit {
+                draw_circle(bulb_x, bulb_y, 7.0, rgba(alpha(base, 0.28)));
+                draw_circle(bulb_x, bulb_y, 3.8, rgba(base));
+            } else {
+                draw_circle(bulb_x, bulb_y, 3.2, darken(base, 0.55));
+            }
+            x += step;
+            idx += 1;
+        }
+    }
+
+    fn draw_santa_hat(&self, corner: Vec2) {
+        // Small hat perched slightly tilted over the card's top-left corner.
+        let brim_left = corner + vec2(-6.0, 2.0);
+        let brim_right = corner + vec2(28.0, -4.0);
+        let tip = corner + vec2(4.0, -24.0);
+        let pom = tip + vec2(-5.0, 4.0);
+        draw_triangle(brim_left, brim_right, tip, rgba(crate::theme::HAT_RED));
+        draw_line(
+            brim_left.x,
+            brim_left.y,
+            brim_right.x,
+            brim_right.y,
+            7.0,
+            rgba(crate::theme::HAT_WHITE),
+        );
+        draw_circle(pom.x, pom.y, 4.5, rgba(crate::theme::HAT_WHITE));
+    }
+
+    fn draw_mini_tree(&self, center_x: f32, bottom_y: f32, height: f32) {
+        let h = height.max(64.0);
+        let trunk_w = (h * 0.12).max(6.0);
+        let trunk_h = (h * 0.16).max(8.0);
+        draw_rectangle(
+            center_x - trunk_w / 2.0,
+            bottom_y - trunk_h,
+            trunk_w,
+            trunk_h,
+            rgba(crate::theme::TRUNK),
+        );
+        let tiers = [
+            (0.14, 0.50, 0.42, crate::theme::PINE_DARK),
+            (0.36, 0.72, 0.34, crate::theme::PINE_MID),
+            (0.58, 0.90, 0.25, crate::theme::PINE_LIGHT),
+        ];
+        for (low, high, half_w, color) in tiers {
+            let y0 = bottom_y - h * low;
+            let y1 = bottom_y - h * high;
+            let hw = h * half_w;
+            draw_triangle(
+                vec2(center_x - hw, y0),
+                vec2(center_x + hw, y0),
+                vec2(center_x, y1),
+                rgba(color),
+            );
+        }
+        let ornaments = [
+            (-0.18, 0.28, crate::theme::GARLAND_BULBS[0]),
+            (0.16, 0.24, crate::theme::GARLAND_BULBS[1]),
+            (0.02, 0.36, crate::theme::GARLAND_BULBS[3]),
+            (-0.12, 0.50, crate::theme::GARLAND_BULBS[1]),
+            (0.11, 0.48, crate::theme::GARLAND_BULBS[0]),
+            (0.0, 0.68, crate::theme::GARLAND_BULBS[3]),
+        ];
+        for (ox, oy, color) in ornaments {
+            draw_circle(
+                center_x + h * ox,
+                bottom_y - h * oy,
+                (h * 0.036).max(2.5),
+                rgba(color),
+            );
+        }
+        // Star topper.
+        let star = vec2(center_x, bottom_y - h * 0.93);
+        let r = (h * 0.075).max(5.0);
+        draw_circle(star.x, star.y, r * 1.4, rgba(alpha(crate::theme::GOLD_STAR, 0.28)));
+        draw_line(
+            star.x - r,
+            star.y,
+            star.x + r,
+            star.y,
+            2.0,
+            rgba(crate::theme::GOLD_STAR),
+        );
+        draw_line(
+            star.x,
+            star.y - r,
+            star.x,
+            star.y + r,
+            2.0,
+            rgba(crate::theme::GOLD_STAR),
+        );
+        let d = r * 0.7;
+        draw_line(
+            star.x - d,
+            star.y - d,
+            star.x + d,
+            star.y + d,
+            1.5,
+            rgba(crate::theme::GOLD_STAR),
+        );
+        draw_line(
+            star.x - d,
+            star.y + d,
+            star.x + d,
+            star.y - d,
+            1.5,
+            rgba(crate::theme::GOLD_STAR),
+        );
+    }
+
+    fn draw_snowflake(&self, center: Vec2, radius: f32, color: Color) {
+        for k in 0..3 {
+            let angle = k as f32 * std::f32::consts::PI / 3.0;
+            let dir = Vec2::from_angle(angle) * radius;
+            draw_line(
+                center.x - dir.x,
+                center.y - dir.y,
+                center.x + dir.x,
+                center.y + dir.y,
+                1.6,
+                color,
+            );
+            for sign in [-1.0f32, 1.0] {
+                let tick_base = center + dir * (0.6 * sign);
+                for side in [-0.55f32, 0.55] {
+                    let branch = Vec2::from_angle(angle + side) * (radius * 0.34 * sign);
+                    draw_line(
+                        tick_base.x,
+                        tick_base.y,
+                        tick_base.x + branch.x,
+                        tick_base.y + branch.y,
+                        1.2,
+                        color,
+                    );
+                }
+            }
+        }
+        draw_circle(center.x, center.y, radius * 0.16, color);
     }
 
     /// The ether monitor's rect on screen (receiver panel + teleprinter
@@ -521,6 +709,9 @@ impl Renderer {
         let frame = ether.frame(macroquad::time::get_time() as f64);
         self.draw_menu_dynamic(ether, &frame, false, menu_decoded, menu_sequence);
         self.draw_menu_selection(state);
+        if self.theme.is_new_year() {
+            self.draw_garland(0);
+        }
     }
 
     /// The menu without the ether monitor panel: cacheable, changes only
@@ -528,20 +719,20 @@ impl Renderer {
     /// composite overlays).
     pub fn draw_main_menu_static(&self, scores: &HighScores, key_online: bool) {
         self.draw_static_frame();
-        self.draw_row(0, &self.border_top(), config::colors::BORDER);
+        self.draw_row(0, &self.border_top(), self.palette().border);
         self.draw_row(
             1,
             &self.fmt("MORSE CODE TERMINAL V1.0 - ESTABLISHED CONNECTION"),
-            config::colors::TITLE,
+            self.palette().title,
         );
         let node = "NODE 1 - CP/M 2.2 - 64KB";
         self.draw_text_at(
             self.cols - 2 - node.len() as i32,
             1,
             node,
-            config::colors::HINT,
+            self.palette().hint,
         );
-        self.draw_row(2, &self.sep_heavy(), config::colors::BORDER);
+        self.draw_row(2, &self.sep_heavy(), self.palette().border);
 
         let art_top_row = 3;
         let art_top = self.offset_y + art_top_row as f32 * self.char_h;
@@ -557,8 +748,23 @@ impl Renderer {
             art_right - art_left,
             art_height,
         ));
-        self.draw_row(16, &self.sep_light(), config::colors::BORDER);
-        self.draw_row(24, &self.fmt(""), config::colors::BORDER);
+        if self.theme.is_new_year() {
+            let tree_h = (art_height * 0.52).min(126.0);
+            let logo_w = LOGO_ROWS[0].0.chars().count() as f32 * self.char_w;
+            let scale = ((art_right - art_left) / logo_w)
+                .min(art_height / (LOGO_ROWS.len() as f32 * self.char_h))
+                .min(1.0);
+            let logo_right = (art_left + (art_right - art_left) / 2.0 + logo_w * scale / 2.0).round();
+            let tree_x = if art_right - logo_right >= tree_h * 0.75 {
+                (logo_right + art_right) / 2.0
+            } else {
+                // Tucked into the trailing empty columns of the logo art on 1024x768.
+                art_right - tree_h * 0.42
+            };
+            self.draw_mini_tree(tree_x, art_top + art_height - 10.0, tree_h);
+        }
+        self.draw_row(16, &self.sep_light(), self.palette().border);
+        self.draw_row(24, &self.fmt(""), self.palette().border);
         // The MORSE INPUT label stays out of the cache: Godot draws it in
         // the per-frame menu layer, AFTER the duty sheet's shadow rects,
         // which would otherwise darken its top (the "shadow" bug).
@@ -587,9 +793,9 @@ impl Renderer {
     /// pending key marks on the MORSE INPUT line (whose static label lives
     /// in the cached screen), drawn over the cache.
     pub fn draw_menu_morse(&self, row: i32, menu_decoded: &str, menu_sequence: &str) {
-        self.draw_text_at(3, row, "MORSE INPUT:", config::colors::HINT);
+        self.draw_text_at(3, row, "MORSE INPUT:", self.palette().hint);
         let text_col = 3 + "MORSE INPUT:".len() as i32 + 2;
-        self.draw_text_at(text_col, row, menu_decoded, config::colors::TEXT);
+        self.draw_text_at(text_col, row, menu_decoded, self.palette().text);
         let marks_col =
             text_col + menu_decoded.len() as i32 + if menu_decoded.is_empty() { 0 } else { 2 };
         self.draw_command_marks(marks_col, row, menu_sequence);
@@ -604,7 +810,7 @@ impl Renderer {
         let max_marks =
             ((self.cols - 2 - col) as f32 * self.char_w / (4.0 * HINT_MORSE_UNIT)) as usize;
         let pattern: String = pattern.chars().take(max_marks).collect();
-        self.draw_morse(x, y, &pattern, HINT_MORSE_UNIT, config::colors::MORSE);
+        self.draw_morse(x, y, &pattern, HINT_MORSE_UNIT, self.palette().morse);
     }
 
     pub fn draw_difficulty_select(&self, state: &GameState, anim: &LicenseAnim) {
@@ -616,20 +822,20 @@ impl Renderer {
     /// cards are a composite overlay).
     pub fn draw_difficulty_static(&self) {
         self.draw_static_frame();
-        self.draw_row(0, &self.border_top(), config::colors::BORDER);
+        self.draw_row(0, &self.border_top(), self.palette().border);
         self.draw_row(
             1,
             &self.fmt("START SHIFT - CHOOSE YOUR LICENSE CLASS"),
-            config::colors::TITLE,
+            self.palette().title,
         );
-        self.draw_row(2, &self.sep_heavy(), config::colors::BORDER);
+        self.draw_row(2, &self.sep_heavy(), self.palette().border);
         self.draw_row(
             self.rows - 4,
             &self.fmt("KEY: -. NOVICE  -..- EXTRA  - TELEGRAPHER  ...-.- / -... MENU"),
-            config::colors::HINT,
+            self.palette().hint,
         );
         self.draw_status_bar("", false);
-        self.draw_text_at(3, self.rows - 5, "MORSE INPUT:", config::colors::HINT);
+        self.draw_text_at(3, self.rows - 5, "MORSE INPUT:", self.palette().hint);
     }
 
     /// The three license cards (lift, selection, sample letter, stamp):
@@ -660,9 +866,9 @@ impl Renderer {
                     rect.w,
                     rect.h,
                     Color::new(
-                        config::colors::BACKGROUND[0] as f32 / 255.0,
-                        config::colors::BACKGROUND[1] as f32 / 255.0,
-                        config::colors::BACKGROUND[2] as f32 / 255.0,
+                        self.palette().background[0] as f32 / 255.0,
+                        self.palette().background[1] as f32 / 255.0,
+                        self.palette().background[2] as f32 / 255.0,
                         0.45 * (1.0 - lift),
                     ),
                 );
@@ -771,23 +977,23 @@ impl Renderer {
             self.offset_y + r0 as f32 * self.char_h,
             w as f32 * self.char_w,
             h as f32 * self.char_h,
-            rgba(config::colors::BACKGROUND),
+            rgba(self.palette().background),
         );
         self.draw_text_at(
             c0,
             r0,
             &format!("╔{}╗", "═".repeat((w - 2) as usize)),
-            config::colors::BORDER,
+            self.palette().border,
         );
         for i in 1..h - 1 {
-            self.draw_char_at(c0, r0 + i, '║', config::colors::BORDER);
-            self.draw_char_at(c0 + w - 1, r0 + i, '║', config::colors::BORDER);
+            self.draw_char_at(c0, r0 + i, '║', self.palette().border);
+            self.draw_char_at(c0 + w - 1, r0 + i, '║', self.palette().border);
         }
         self.draw_text_at(
             c0,
             r0 + h - 1,
             &format!("╚{}╝", "═".repeat((w - 2) as usize)),
-            config::colors::BORDER,
+            self.palette().border,
         );
         let cx = self.offset_x + (c0 as f32 + w as f32 / 2.0) * self.char_w;
         let blink = (t * 4.0) as i64 % 2 == 0 || t > 2.0;
@@ -796,7 +1002,7 @@ impl Renderer {
                 vec2(cx, self.offset_y + (r0 + 2) as f32 * self.char_h),
                 "END OF SHIFT",
                 self.font_size * 2,
-                (config::colors::MORSE, NEON_GLOW_ORANGE, 1.0),
+                (self.palette().morse, NEON_GLOW_ORANGE, 1.0),
             );
         }
         for (i, line) in [
@@ -810,7 +1016,7 @@ impl Renderer {
                 c0 + (w - line.len() as i32) / 2,
                 r0 + 4 + i as i32,
                 line,
-                config::colors::TEXT,
+                self.palette().text,
             );
         }
         let shown = ((t * 12.0) as i64).min(30) as f64 / 30.0;
@@ -818,15 +1024,15 @@ impl Renderer {
             (
                 "WORDS SENT",
                 (state.words_completed as f64 * shown).round() as i64,
-                config::colors::CORRECT,
+                self.palette().correct,
             ),
             (
                 "ERRORS",
                 (state.total_errors as f64 * shown).round() as i64,
                 if state.total_errors > 0 {
-                    config::colors::WRONG
+                    self.palette().wrong
                 } else {
-                    config::colors::CORRECT
+                    self.palette().correct
                 },
             ),
         ];
@@ -834,12 +1040,12 @@ impl Renderer {
             stats.push((
                 "TELEGRAMS DELIVERED",
                 (state.telegrams_delivered() as f64 * shown).round() as i64,
-                config::colors::CORRECT,
+                self.palette().correct,
             ));
         }
         for (i, (label, value, color)) in stats.iter().enumerate() {
             let row = r0 + 7 + i as i32;
-            self.draw_text_at(c0 + 10, row, label, config::colors::HINT);
+            self.draw_text_at(c0 + 10, row, label, self.palette().hint);
             self.draw_text_at(c0 + 36, row, &format!("{:3}", value), *color);
         }
         let fill = (t / config::SHIFT_END_SECONDS).clamp(0.0, 1.0) as f32;
@@ -848,16 +1054,16 @@ impl Renderer {
             c0 + 3,
             bar_row,
             "WRITING YOUR QSL CARD",
-            config::colors::HINT,
+            self.palette().hint,
         );
-        self.draw_segment_bar(c0 + 26, bar_row, w - 30, fill, config::colors::MORSE);
+        self.draw_segment_bar(c0 + 26, bar_row, w - 30, fill, self.palette().morse);
         if t >= config::SHIFT_END_SKIP_AFTER {
             let hint = "ENTER / KEY : SHOW IT NOW";
             self.draw_text_at(
                 c0 + (w - hint.len() as i32) / 2,
                 r0 + h - 2,
                 hint,
-                config::colors::HINT,
+                self.palette().hint,
             );
         }
     }
@@ -920,7 +1126,7 @@ impl Renderer {
             0.0,
             self.width,
             self.height,
-            rgba(config::colors::BACKGROUND),
+            rgba(self.palette().background),
         );
         if self.egg_profile.blank {
             return;
@@ -972,7 +1178,7 @@ impl Renderer {
         } else {
             "[ FLUX CAPACITOR ENGAGED ]"
         };
-        self.egg_text(2.0, title, 1, config::colors::TITLE, NEON_GLOW_ORANGE, 0.6);
+        self.egg_text(2.0, title, 1, self.palette().title, NEON_GLOW_ORANGE, 0.6);
         self.egg_text(
             6.0,
             &format!("{mph:2} MPH"),
@@ -994,7 +1200,7 @@ impl Renderer {
                 26.0,
                 "1.21 GIGAWATTS",
                 1,
-                config::colors::HINT,
+                self.palette().hint,
                 NEON_GLOW_ORANGE,
                 0.4,
             );
@@ -1077,7 +1283,7 @@ impl Renderer {
             let row = 3.0 + i as f32 * 4.0;
             if t > 0.3 * i as f64 {
                 self.egg_text(row, value, 2, *color, *glow, 1.0);
-                self.egg_text(row + 1.6, label, 1, config::colors::HINT, *glow, 0.3);
+                self.egg_text(row + 1.6, label, 1, self.palette().hint, *glow, 0.3);
             }
         }
         if egg_scott_on(t) {
@@ -1088,7 +1294,7 @@ impl Renderer {
                 22.0,
                 "ROADS? WHERE WE'RE GOING, WE DON'T NEED ROADS.",
                 1,
-                config::colors::TEXT,
+                self.palette().text,
                 NEON_GLOW_ORANGE,
                 0.4,
             );
@@ -1098,7 +1304,7 @@ impl Renderer {
                 self.rows as f32 - 3.0,
                 "PRESS ANY KEY TO RETURN TO 2026",
                 1,
-                config::colors::HINT,
+                self.palette().hint,
                 NEON_GLOW_ORANGE,
                 0.2,
             );
@@ -1137,25 +1343,25 @@ impl Renderer {
 
     pub fn draw_game_over(&self, state: &GameState, scores: &HighScores) {
         self.draw_static_frame();
-        self.draw_row(0, &self.border_top(), config::colors::BORDER);
+        self.draw_row(0, &self.border_top(), self.palette().border);
         self.draw_row(
             1,
             &self.fmt("SHIFT OVER - YOUR QSL CARD FROM LINKMEETUP#9"),
-            config::colors::TITLE,
+            self.palette().title,
         );
-        self.draw_row(2, &self.sep_heavy(), config::colors::BORDER);
+        self.draw_row(2, &self.sep_heavy(), self.palette().border);
         self.draw_row(
             self.rows - 5,
             &self.fmt(&format!(
                 "DOT / ENTER : NEW SHIFT AS {}     DASH / ESC : MENU",
                 state.nickname
             )),
-            config::colors::HINT,
+            self.palette().hint,
         );
         self.draw_row(
             self.rows - 4,
             &self.fmt("HOLD KEY 2 SEC AND RELEASE (OR L) : STATION LOG"),
-            config::colors::HINT,
+            self.palette().hint,
         );
         self.draw_status_bar("", false);
         // Godot composites the card's own viewport at a whole-pixel origin.
@@ -1176,8 +1382,15 @@ impl Renderer {
         let dash = 22.0;
         let mut x = rect.x + inset;
         let mut k = 0;
+        let new_year = self.theme.is_new_year();
         while x < rect.x + rect.w - inset - dash {
-            let color = if k % 2 == 0 { INK_RED } else { INK_BLUE };
+            let color = if k % 2 == 0 {
+                INK_RED
+            } else if new_year {
+                INK_GREEN
+            } else {
+                INK_BLUE
+            };
             draw_rectangle(x, rect.y + inset, dash - 6.0, 5.0, rgba(color));
             draw_rectangle(
                 x,
@@ -1192,7 +1405,13 @@ impl Renderer {
         let mut y = rect.y + inset + dash;
         k = 1;
         while y < rect.y + rect.h - inset - dash {
-            let color = if k % 2 == 0 { INK_RED } else { INK_BLUE };
+            let color = if k % 2 == 0 {
+                INK_RED
+            } else if new_year {
+                INK_GREEN
+            } else {
+                INK_BLUE
+            };
             draw_rectangle(rect.x + inset, y, 5.0, dash - 6.0, rgba(color));
             draw_rectangle(
                 rect.x + rect.w - inset - 5.0,
@@ -1448,13 +1667,28 @@ impl Renderer {
             small - 2,
             alpha(INK, 0.28),
         );
-        self.ink_text(
-            left,
-            rect.y + rect.h - 34.0,
-            "73 = BEST REGARDS FROM LINKMEETUP#9",
-            small,
-            alpha(INK, 0.6),
-        );
+        if self.theme.is_new_year() {
+            self.ink_text(
+                left,
+                rect.y + rect.h - 34.0,
+                "73 AND HAPPY NEW YEAR 2027 FROM LINKMEETUP#9",
+                small,
+                alpha(INK_GREEN, 0.85),
+            );
+            self.draw_snowflake(
+                vec2(rect.x + rect.w - 48.0, rect.y + rect.h - 44.0),
+                16.0,
+                rgba(alpha(INK_BLUE, 0.65)),
+            );
+        } else {
+            self.ink_text(
+                left,
+                rect.y + rect.h - 34.0,
+                "73 = BEST REGARDS FROM LINKMEETUP#9",
+                small,
+                alpha(INK, 0.6),
+            );
+        }
     }
 
     fn qsl_verdict(
@@ -1705,17 +1939,17 @@ impl Renderer {
     /// cacheable; changes never (the records table is a composite overlay).
     pub fn draw_high_scores_static(&self) {
         self.draw_static_frame();
-        self.draw_row(0, &self.border_top(), config::colors::BORDER);
+        self.draw_row(0, &self.border_top(), self.palette().border);
         self.draw_row(
             1,
             &self.fmt("LAST CALLERS - STATION LOG OF LINKMEETUP#9"),
-            config::colors::TITLE,
+            self.palette().title,
         );
-        self.draw_row(2, &self.sep_heavy(), config::colors::BORDER);
+        self.draw_row(2, &self.sep_heavy(), self.palette().border);
         self.draw_row(
             self.rows - 4,
             &self.fmt("- / TAB NEXT TABLE   ...-.- / -... / ESC MENU"),
-            config::colors::HINT,
+            self.palette().hint,
         );
         self.draw_status_bar("", false);
 
@@ -1800,7 +2034,7 @@ impl Renderer {
         );
 
         self.draw_dog_ear(rect, 34.0);
-        self.draw_text_at(3, self.rows - 5, "MORSE INPUT:", config::colors::HINT);
+        self.draw_text_at(3, self.rows - 5, "MORSE INPUT:", self.palette().hint);
     }
 
     /// The records table (sessions + the selected class's best) and the
@@ -1912,17 +2146,17 @@ impl Renderer {
     /// change per toggle, never per frame).
     pub fn draw_settings_static(&self) {
         self.draw_static_frame();
-        self.draw_row(0, &self.border_top(), config::colors::BORDER);
+        self.draw_row(0, &self.border_top(), self.palette().border);
         self.draw_row(
             1,
             &self.fmt("SETTINGS - STATION PREFS"),
-            config::colors::TITLE,
+            self.palette().title,
         );
-        self.draw_row(2, &self.sep_heavy(), config::colors::BORDER);
+        self.draw_row(2, &self.sep_heavy(), self.palette().border);
         self.draw_row(
             self.rows - 4,
             &self.fmt(". NEXT  - PREV  .-.-. APPLY  ...-.- MENU"),
-            config::colors::HINT,
+            self.palette().hint,
         );
         self.draw_status_bar("", false);
 
@@ -1943,7 +2177,7 @@ impl Renderer {
             INK_RED,
         );
         self.draw_dog_ear(rect, 34.0);
-        self.draw_text_at(3, self.rows - 5, "MORSE INPUT:", config::colors::HINT);
+        self.draw_text_at(3, self.rows - 5, "MORSE INPUT:", self.palette().hint);
     }
 
     /// The settings paper (shared by the static bake and the dynamic
@@ -2046,22 +2280,22 @@ impl Renderer {
     /// callsign table: cacheable; changes only per screen entry.
     pub fn draw_nickname_static(&self, state: &GameState) {
         self.draw_static_frame();
-        self.draw_row(0, &self.border_top(), config::colors::BORDER);
+        self.draw_row(0, &self.border_top(), self.palette().border);
         self.draw_row(
             1,
             &self.fmt("OPERATOR LICENSE - ENTER YOUR CALLSIGN"),
-            config::colors::TITLE,
+            self.palette().title,
         );
-        self.draw_row(2, &self.sep_heavy(), config::colors::BORDER);
+        self.draw_row(2, &self.sep_heavy(), self.palette().border);
         self.draw_row(
             self.rows - 5,
             &self.fmt("KEY OR TYPE YOUR CALLSIGN - UP TO 15 CHARACTERS"),
-            config::colors::HINT,
+            self.palette().hint,
         );
         self.draw_row(
             self.rows - 4,
             &self.fmt("AR .-.-. CONFIRM   HH ........ DELETE LAST   SK ...-.- MENU"),
-            config::colors::HINT,
+            self.palette().hint,
         );
         self.draw_status_bar("", false);
 
@@ -2123,7 +2357,7 @@ impl Renderer {
             alpha(INK, 0.5),
         );
         self.ink_text(sig_x, sig_y, "____________________", small, alpha(INK, 0.5));
-        self.draw_text_at(3, self.rows - 6, "MORSE INPUT:", config::colors::HINT);
+        self.draw_text_at(3, self.rows - 6, "MORSE INPUT:", self.palette().hint);
     }
 
     /// The keyed callsign and the renewal/best line: change per keyed
@@ -2232,7 +2466,7 @@ impl Renderer {
         self.draw_static_frame();
         let mode = state.practice_mode.as_str();
         let free = mode != "koch";
-        self.draw_row(0, &self.border_top(), config::colors::BORDER);
+        self.draw_row(0, &self.border_top(), self.palette().border);
         let name = match mode {
             "free" => "FREE PRACTICE",
             "ear" => "BY EAR",
@@ -2247,20 +2481,20 @@ impl Renderer {
         self.draw_row(
             1,
             &self.fmt(&format!("{title}{}{key_hint}", " ".repeat(spaces as usize))),
-            config::colors::TITLE,
+            self.palette().title,
         );
-        self.draw_row(2, &self.sep_heavy(), config::colors::BORDER);
-        self.draw_row(4, &self.sep_light(), config::colors::BORDER);
+        self.draw_row(2, &self.sep_heavy(), self.palette().border);
+        self.draw_row(4, &self.sep_light(), self.palette().border);
         let prompt = match mode {
             "free" => "KEY THIS ONE - THEN THE NEXT:",
             "ear" => "LISTEN AND KEY WHAT YOU HEARD:",
             _ => "LISTEN, THEN KEY IT BACK:",
         };
-        self.draw_row(5, &self.fmt(prompt), config::colors::TEXT);
-        self.draw_row(10, &self.sep_light(), config::colors::BORDER);
-        self.draw_row(11, &self.fmt("RECEIVER TAPE:"), config::colors::TEXT);
+        self.draw_row(5, &self.fmt(prompt), self.palette().text);
+        self.draw_row(10, &self.sep_light(), self.palette().border);
+        self.draw_row(11, &self.fmt("RECEIVER TAPE:"), self.palette().text);
         self.draw_paper_tape(self.tape_rect(12));
-        self.draw_row(15, &self.sep_light(), config::colors::BORDER);
+        self.draw_row(15, &self.sep_light(), self.palette().border);
         if free {
             self.draw_alphabet_chart(16, state);
         } else {
@@ -2276,12 +2510,12 @@ impl Renderer {
                         .collect::<Vec<_>>()
                         .join(" ")
                 )),
-                config::colors::MENU_HEADER,
+                self.palette().menu_header,
             );
-            self.draw_row(17, &self.sep_light(), config::colors::BORDER);
+            self.draw_row(17, &self.sep_light(), self.palette().border);
             self.draw_alphabet_chart(18, state);
         }
-        self.draw_row(24, &self.sep_light(), config::colors::BORDER);
+        self.draw_row(24, &self.sep_light(), self.palette().border);
         if mode == "ear" {
             self.draw_row(
                 25,
@@ -2289,13 +2523,13 @@ impl Renderer {
                     "ENTER : HEAR IT AGAIN   AFTER {} MISSES THE ANSWER IS SHOWN",
                     GameController::EAR_MISSES_TO_SHOW
                 )),
-                config::colors::HINT,
+                self.palette().hint,
             );
         } else if free {
             self.draw_row(
                 25,
                 &self.fmt("RANDOM LETTERS AND DIGITS FROM THE WHOLE CODE - NO LESSONS"),
-                config::colors::HINT,
+                self.palette().hint,
             );
         } else {
             self.draw_row(
@@ -2305,13 +2539,13 @@ impl Renderer {
                     GameController::KOCH_WINDOW,
                     (GameController::KOCH_PASS * 100.0).round() as i64
                 )),
-                config::colors::HINT,
+                self.palette().hint,
             );
         }
         self.draw_row(
             self.rows - 4,
             &self.fmt("........ / C CLEAR   .-... / M ETHER   TAB NEXT MODE   ESC MENU"),
-            config::colors::HINT,
+            self.palette().hint,
         );
         self.draw_status_bar("", false);
     }
@@ -2339,7 +2573,7 @@ impl Renderer {
     }
 
     pub fn draw_practice_dynamic(&self, state: &GameState, rhythm: &Rhythm, now: f64) {
-        self.draw_row(3, &self.practice_counters_text(state), config::colors::TEXT);
+        self.draw_row(3, &self.practice_counters_text(state), self.palette().text);
         self.draw_practice_letter(6, state);
         // The transient banner is composite-only: the Practice cache holds
         // the static layer, so a banner window opening or expiring just
@@ -2391,12 +2625,12 @@ impl Renderer {
                 let row = start_row + idx as i32 / per_row;
                 let col = 2 + idx as i32 % per_row * entry_cols;
                 let color = match (idx + 1).cmp(&learned) {
-                    std::cmp::Ordering::Equal => config::colors::AMBER,
+                    std::cmp::Ordering::Equal => self.palette().amber,
                     std::cmp::Ordering::Greater => {
-                        alpha(config::colors::HINT, if labels { 0.3 } else { 0.2 })
+                        alpha(self.palette().hint, if labels { 0.3 } else { 0.2 })
                     }
-                    _ if labels => config::colors::TEXT,
-                    _ => config::colors::HINT,
+                    _ if labels => self.palette().text,
+                    _ => self.palette().hint,
                 };
                 if labels {
                     self.draw_char_at(col, row, letter, color);
@@ -2422,7 +2656,7 @@ impl Renderer {
     /// key/decode events.
     pub fn draw_playing_static(&self, state: &GameState) {
         self.draw_static_frame();
-        self.draw_row(0, &self.border_top(), config::colors::BORDER);
+        self.draw_row(0, &self.border_top(), self.palette().border);
         let left = "TELEGRAPH LINE 1 - LINKMEETUP#9";
         let right = format!(
             "OPERATOR {} - {}",
@@ -2433,14 +2667,14 @@ impl Renderer {
         self.draw_row(
             1,
             &self.fmt(&format!("{left}{}{right}", " ".repeat(spaces as usize))),
-            config::colors::TITLE,
+            self.palette().title,
         );
-        self.draw_row(2, &self.sep_heavy(), config::colors::BORDER);
+        self.draw_row(2, &self.sep_heavy(), self.palette().border);
         let settings = config::difficulty_settings(&state.difficulty);
-        self.draw_text_at(PANEL_COL_SESSION, 3, "SHIFT TIME", config::colors::HINT);
-        self.draw_text_at(PANEL_COL_SPEED, 3, "SPEED", config::colors::HINT);
-        self.draw_text_at(PANEL_COL_SENT, 3, "SENT", config::colors::HINT);
-        self.draw_text_at(PANEL_COL_ERRORS, 3, "ERRORS", config::colors::HINT);
+        self.draw_text_at(PANEL_COL_SESSION, 3, "SHIFT TIME", self.palette().hint);
+        self.draw_text_at(PANEL_COL_SPEED, 3, "SPEED", self.palette().hint);
+        self.draw_text_at(PANEL_COL_SENT, 3, "SENT", self.palette().hint);
+        self.draw_text_at(PANEL_COL_ERRORS, 3, "ERRORS", self.palette().hint);
         self.draw_text_at(
             PANEL_COL_STREAK,
             3,
@@ -2448,7 +2682,7 @@ impl Renderer {
                 "STREAK {} = +{}s",
                 settings.streak_bonus_every_words, settings.streak_bonus_amount as i64
             ),
-            config::colors::HINT,
+            self.palette().hint,
         );
         for c in PANEL_SEPARATORS {
             let x = self.offset_x + c as f32 * self.char_w + self.char_w / 2.0;
@@ -2457,17 +2691,17 @@ impl Renderer {
                 self.offset_y + 3.0 * self.char_h + 2.0,
                 2.0,
                 2.0 * self.char_h - 4.0,
-                rgba(alpha(config::colors::BORDER, 0.5)),
+                rgba(alpha(self.palette().border, 0.5)),
             );
         }
-        self.draw_row(5, &self.sep_light(), config::colors::BORDER);
-        self.draw_row(11, &self.sep_light(), config::colors::BORDER);
-        self.draw_row(12, &self.fmt("RECEIVER TAPE:"), config::colors::TEXT);
+        self.draw_row(5, &self.sep_light(), self.palette().border);
+        self.draw_row(11, &self.sep_light(), self.palette().border);
+        self.draw_row(12, &self.fmt("RECEIVER TAPE:"), self.palette().text);
         if state.current_state == State::Playing {
             self.draw_paper_tape(self.tape_rect(13));
         }
-        self.draw_row(16, &self.sep_light(), config::colors::BORDER);
-        self.draw_row(17, &self.fmt("TRANSMISSION LOG:"), config::colors::TEXT);
+        self.draw_row(16, &self.sep_light(), self.palette().border);
+        self.draw_row(17, &self.fmt("TRANSMISSION LOG:"), self.palette().text);
         let log_rect = Rect::new(
             self.offset_x + 2.0 * self.char_w + 4.0,
             self.offset_y + LOG_TOP_ROW as f32 * self.char_h + 2.0,
@@ -2478,7 +2712,7 @@ impl Renderer {
         self.draw_row(
             self.rows - 4,
             &self.fmt("........ / C CLEAR   .-... / M ETHER   ...-.- TWICE / ESC ESC ABORT"),
-            config::colors::HINT,
+            self.palette().hint,
         );
         self.draw_status_bar("", false);
     }
@@ -2524,7 +2758,7 @@ impl Renderer {
             } else {
                 "PRESS ESC AGAIN TO ABORT THE SHIFT (NOT SAVED)".to_string()
             };
-            return Some((text, config::colors::WRONG));
+            return Some((text, self.palette().wrong));
         }
         if state.level_change_time >= 0.0
             && now - state.level_change_time < config::LEVEL_BANNER_SECONDS
@@ -2538,9 +2772,9 @@ impl Renderer {
                 "BACK TO SHORTER WORDS - KEEP GOING".to_string()
             };
             let color = if state.level_up {
-                config::colors::AMBER
+                self.palette().amber
             } else {
-                config::colors::WARNING
+                self.palette().warning
             };
             return Some((text, color));
         }
@@ -2553,7 +2787,7 @@ impl Renderer {
             } else {
                 format!("QRS - THE LINE SLOWS DOWN FOR YOU - {pause}")
             };
-            return Some((text, config::colors::MORSE));
+            return Some((text, self.palette().morse));
         }
         if state.telegram_banner_time >= 0.0
             && now - state.telegram_banner_time < config::TELEGRAM_BANNER_SECONDS
@@ -2569,10 +2803,10 @@ impl Renderer {
                     words.collected_telegram_count(scores, &state.nickname),
                     words.telegram_count()
                 );
-                color = config::colors::AMBER;
+                color = self.palette().amber;
             } else if tg.delivered {
                 text = format!("TELEGRAM DELIVERED: {} {}", tg.year, tg.source);
-                color = config::colors::CORRECT;
+                color = self.palette().correct;
             } else if tg.sent == tg.total {
                 text = format!(
                     "TELEGRAM REJECTED: {} ERRORS, {} ALLOWED - {} {}",
@@ -2581,13 +2815,13 @@ impl Renderer {
                     tg.year,
                     tg.source
                 );
-                color = config::colors::WARNING;
+                color = self.palette().warning;
             } else {
                 text = format!(
                     "TELEGRAM {}/{} WORDS: {} {} - NOT FOR THE ARCHIVE",
                     tg.sent, tg.total, tg.year, tg.source
                 );
-                color = config::colors::WARNING;
+                color = self.palette().warning;
             }
             return Some((text, color));
         }
@@ -2602,9 +2836,9 @@ impl Renderer {
             return Some((
                 text,
                 if critical {
-                    config::colors::WRONG
+                    self.palette().wrong
                 } else {
-                    config::colors::WARNING
+                    self.palette().warning
                 },
             ));
         }
@@ -2635,7 +2869,7 @@ impl Renderer {
                             rhythm.letter_gap()
                         )
                     },
-                    config::colors::MORSE,
+                    self.palette().morse,
                 )
             });
         if state.practice_mode == "koch" {
@@ -2649,7 +2883,7 @@ impl Renderer {
                     .unwrap();
                 return Some((
                     format!("NEW CHARACTER LEARNED: {letter} - IT IS IN THE LESSON NOW"),
-                    config::colors::AMBER,
+                    self.palette().amber,
                 ));
             }
             return speed;
@@ -2695,25 +2929,25 @@ impl Renderer {
                 "-- WPM".to_string()
             },
             if wpm > 0 {
-                config::colors::TITLE
+                self.palette().title
             } else {
-                alpha(config::colors::HINT, 0.5)
+                alpha(self.palette().hint, 0.5)
             },
         );
         self.draw_text_at(
             PANEL_COL_SENT,
             4,
             &format!("{:03}", state.words_completed),
-            config::colors::TITLE,
+            self.palette().title,
         );
         self.draw_text_at(
             PANEL_COL_ERRORS,
             4,
             &format!("{:02}", state.total_errors),
             if state.total_errors > 0 {
-                config::colors::WRONG
+                self.palette().wrong
             } else {
-                config::colors::TITLE
+                self.palette().title
             },
         );
         let every = settings.streak_bonus_every_words as i32;
@@ -2728,10 +2962,10 @@ impl Renderer {
                 self.offset_y + 4.5 * self.char_h,
             );
             if i < lit {
-                draw_circle(c.x, c.y, 9.0, rgba(alpha(config::colors::CORRECT, 0.25)));
-                draw_circle(c.x, c.y, 6.0, rgba(config::colors::CORRECT));
+                draw_circle(c.x, c.y, 9.0, rgba(alpha(self.palette().correct, 0.25)));
+                draw_circle(c.x, c.y, 6.0, rgba(self.palette().correct));
             } else {
-                draw_circle(c.x, c.y, 6.0, rgba(alpha(config::colors::BORDER, 0.15)));
+                draw_circle(c.x, c.y, 6.0, rgba(alpha(self.palette().border, 0.15)));
             }
         }
     }
@@ -2775,7 +3009,7 @@ impl Renderer {
                 "TELEGRAM #{:03} - KEY THIS WORD:",
                 state.transmission_log.len() + 1
             ),
-            config::colors::TEXT,
+            self.palette().text,
         );
     }
 
@@ -3023,13 +3257,13 @@ impl Renderer {
 
     fn letter_style(&self, state: &str, is_current: bool) -> (Rgba, Rgba, f32) {
         if state == "green" {
-            (config::colors::CORRECT, NEON_GLOW_GREEN, 1.0)
+            (self.palette().correct, NEON_GLOW_GREEN, 1.0)
         } else if state == "red" {
-            (config::colors::WRONG, NEON_GLOW_RED, 1.0)
+            (self.palette().wrong, NEON_GLOW_RED, 1.0)
         } else if is_current {
-            (config::colors::TITLE, NEON_GLOW_ORANGE, 1.0)
+            (self.palette().title, NEON_GLOW_ORANGE, 1.0)
         } else {
-            (config::colors::TEXT, NEON_GLOW_ORANGE, 0.6)
+            (self.palette().text, NEON_GLOW_ORANGE, 0.6)
         }
     }
 
@@ -3257,7 +3491,7 @@ impl Renderer {
                 let style = styles
                     .get(i)
                     .copied()
-                    .unwrap_or((config::colors::TEXT, NEON_GLOW_ORANGE, 0.6));
+                    .unwrap_or((self.palette().text, NEON_GLOW_ORANGE, 0.6));
                 self.neon_halo(vec2(cx, letter_center_y), ch, big, style);
             }
             gl_use_default_material();
@@ -3267,7 +3501,7 @@ impl Renderer {
             let style = styles
                 .get(i)
                 .copied()
-                .unwrap_or((config::colors::TEXT, NEON_GLOW_ORANGE, 0.6));
+                .unwrap_or((self.palette().text, NEON_GLOW_ORANGE, 0.6));
             self.neon_core(vec2(cx, letter_center_y), ch, big, style);
             if i as i32 <= show_hint_upto {
                 let code = morse::encode_char(ch).unwrap();
@@ -3276,7 +3510,7 @@ impl Renderer {
                     hint_center_y,
                     code,
                     u,
-                    config::colors::HINT,
+                    self.palette().hint,
                 );
             }
         }
@@ -3311,7 +3545,7 @@ impl Renderer {
             let c = if i < lit {
                 color
             } else {
-                alpha(config::colors::BORDER, 0.12)
+                alpha(self.palette().border, 0.12)
             };
             draw_rectangle(x, y, self.char_w - 3.0, self.char_h - 10.0, rgba(c));
         }
@@ -3319,13 +3553,13 @@ impl Renderer {
 
     fn time_color(&self, seconds: f64, thresholds: [f64; 3]) -> Rgba {
         if seconds > thresholds[0] {
-            config::colors::CORRECT
+            self.palette().correct
         } else if seconds > thresholds[1] {
-            config::colors::HIGHLIGHT
+            self.palette().highlight
         } else if seconds > thresholds[2] {
-            config::colors::WRONG
+            self.palette().wrong
         } else {
-            config::colors::CRITICAL
+            self.palette().critical
         }
     }
 
@@ -3555,7 +3789,7 @@ impl Renderer {
     /// changes only when the connection phase advances.
     pub fn draw_ready_static(&self, state: &GameState) {
         self.draw_static_frame();
-        self.draw_row(0, &self.border_top(), config::colors::BORDER);
+        self.draw_row(0, &self.border_top(), self.palette().border);
         let left = "KEY CHECK - BEFORE THE SHIFT";
         let right = format!(
             "OPERATOR {} - {}",
@@ -3566,14 +3800,14 @@ impl Renderer {
         self.draw_row(
             1,
             &self.fmt(&format!("{left}{}{right}", " ".repeat(spaces as usize))),
-            config::colors::TITLE,
+            self.palette().title,
         );
-        self.draw_row(2, &self.sep_heavy(), config::colors::BORDER);
+        self.draw_row(2, &self.sep_heavy(), self.palette().border);
         let phase = state.connection_phase;
         self.draw_row(
             3,
             &self.fmt("CHECK YOUR TELEGRAPH KEY (THE SPACE BAR WORKS TOO):"),
-            config::colors::TEXT,
+            self.palette().text,
         );
         let steps = [
             ("[1] TAP THE KEY BRIEFLY", "= DOT", "."),
@@ -3584,11 +3818,11 @@ impl Renderer {
             let done = phase > i;
             let current = phase == i;
             let color = if done {
-                config::colors::CORRECT
+                self.palette().correct
             } else if current {
-                config::colors::TITLE
+                self.palette().title
             } else {
-                alpha(config::colors::HINT, 0.5)
+                alpha(self.palette().hint, 0.5)
             };
             self.draw_text_at(2, row, step.0, color);
             self.draw_text_at(37, row, step.1, color);
@@ -3600,24 +3834,24 @@ impl Renderer {
                 color,
             );
             if done {
-                self.draw_text_at(52, row, "OK", config::colors::CORRECT);
+                self.draw_text_at(52, row, "OK", self.palette().correct);
             } else if current {
-                self.draw_text_at(52, row, "<", config::colors::TITLE);
+                self.draw_text_at(52, row, "<", self.palette().title);
             }
         }
-        self.draw_row(10, &self.sep_light(), config::colors::BORDER);
-        self.draw_row(11, &self.fmt("RECEIVER TAPE:"), config::colors::TEXT);
+        self.draw_row(10, &self.sep_light(), self.palette().border);
+        self.draw_row(11, &self.fmt("RECEIVER TAPE:"), self.palette().text);
         self.draw_paper_tape(self.tape_rect(12));
-        self.draw_row(15, &self.sep_light(), config::colors::BORDER);
+        self.draw_row(15, &self.sep_light(), self.palette().border);
         self.draw_row(
             16,
             &self.fmt("HOW MORSE WORKS:"),
-            config::colors::MENU_HEADER,
+            self.palette().menu_header,
         );
         self.draw_row(
             17,
             &self.fmt("EVERY LETTER IS A SHORT PATTERN OF DOTS AND DASHES:"),
-            config::colors::TEXT,
+            self.palette().text,
         );
         let mut col = 4;
         for letter in ["E", "T", "A", "N", "S", "O"] {
@@ -3625,7 +3859,7 @@ impl Renderer {
                 col,
                 18,
                 letter.chars().next().unwrap(),
-                config::colors::TITLE,
+                self.palette().title,
             );
             let code = morse::encode_char(letter.chars().next().unwrap()).unwrap();
             self.draw_morse(
@@ -3633,25 +3867,25 @@ impl Renderer {
                 self.offset_y + 18.0 * self.char_h + self.char_h / 2.0,
                 code,
                 HINT_MORSE_UNIT,
-                config::colors::MORSE,
+                self.palette().morse,
             );
             col += 10;
         }
         self.draw_row(
             19,
             &self.fmt("AFTER A LETTER, PAUSE FOR ABOUT A SECOND - THAT ENDS THE LETTER."),
-            config::colors::TEXT,
+            self.palette().text,
         );
         self.draw_row(
             20,
             &self.fmt("THE CODE TO SEND IS SHOWN UNDER EACH LETTER. MISSED? JUST KEY IT AGAIN."),
-            config::colors::TEXT,
+            self.palette().text,
         );
         self.draw_key_picture(21, self.rows - 6, false);
         self.draw_row(
             self.rows - 4,
             &self.fmt("HOLD KEY 2 SEC AND RELEASE (OR ESC) : MENU"),
-            config::colors::HINT,
+            self.palette().hint,
         );
         self.draw_status_bar("", false);
     }
@@ -3664,9 +3898,9 @@ impl Renderer {
                 8,
                 &self.fmt(&state.key_check_text),
                 if state.key_check_ok {
-                    config::colors::CORRECT
+                    self.palette().correct
                 } else {
-                    config::colors::AMBER
+                    self.palette().amber
                 },
             );
         }
@@ -4029,7 +4263,7 @@ impl Renderer {
                 contact.x,
                 contact.y,
                 1.0,
-                rgba(alpha(config::colors::HINT, 0.4)),
+                rgba(alpha(self.palette().hint, 0.4)),
             );
         }
         let cable = [
@@ -4057,7 +4291,7 @@ impl Renderer {
             (self.cols - label.len() as i32) / 2,
             top + 1,
             label,
-            alpha(config::colors::HINT, 0.8),
+            alpha(self.palette().hint, 0.8),
         );
     }
 
@@ -4140,7 +4374,7 @@ impl Renderer {
         let tr = vec2(rect.x + rect.w, rect.y);
         let a = tr + vec2(-fold, 0.0);
         let b = tr + vec2(0.0, fold);
-        draw_triangle(a, tr, b, rgba(config::colors::BACKGROUND));
+        draw_triangle(a, tr, b, rgba(self.palette().background));
         let corner = tr + vec2(-fold, fold);
         draw_triangle(
             a + vec2(2.0, 3.0),
@@ -4172,7 +4406,7 @@ impl Renderer {
                 rect.w + 8.0,
                 rect.h + 8.0,
                 4.0,
-                rgba(config::colors::BORDER),
+                rgba(self.palette().border),
             );
         }
         let left = rect.x + 18.0;
@@ -4340,9 +4574,9 @@ impl Renderer {
     }
 
     fn draw_static_frame(&self) {
-        clear_background(rgba(config::colors::BACKGROUND));
+        clear_background(rgba(self.palette().background));
         for row in 1..self.rows - 1 {
-            self.draw_row(row, &self.empty_row_str(), config::colors::BORDER);
+            self.draw_row(row, &self.empty_row_str(), self.palette().border);
         }
     }
 
@@ -4364,12 +4598,21 @@ impl Renderer {
 
         let mut y = row_y(0);
         let hx = self.ink_text(left, y, "LINKMEETUP#9", small, INK_RED);
+        let sheet_title = if self.theme.is_new_year() {
+            "TELEGRAPH STATION - HAPPY NEW YEAR 2027"
+        } else {
+            "TELEGRAPH STATION - DUTY SHEET"
+        };
         self.ink_text(
             hx + advance,
             y,
-            "TELEGRAPH STATION - DUTY SHEET",
+            sheet_title,
             small,
-            INK,
+            if self.theme.is_new_year() {
+                INK_GREEN
+            } else {
+                INK
+            },
         );
         let date = local_date();
         self.ink_text(
@@ -4490,6 +4733,9 @@ impl Renderer {
             card_size.y,
         );
         self.draw_paper(card);
+        if self.theme.is_new_year() {
+            self.draw_santa_hat(card.point());
+        }
         let content = card.point() + vec2(padding, padding);
         draw_texture_ex(
             &self.wordmark,
@@ -4542,7 +4788,7 @@ impl Renderer {
                 }
                 let fg_value = hex_value(fg.as_bytes()[i] as char);
                 let color = if fg_value == 0 {
-                    rgba(config::colors::BACKGROUND)
+                    rgba(self.palette().background)
                 } else {
                     rgba(VGA[fg_value])
                 };
@@ -4583,25 +4829,25 @@ impl Renderer {
             status_led_col = 2 + prefix.len() as i32 + pad;
         }
         if footer.is_empty() {
-            self.draw_row(status_row - 1, &self.sep_heavy(), config::colors::BORDER);
+            self.draw_row(status_row - 1, &self.sep_heavy(), self.palette().border);
         } else {
-            self.draw_row(status_row - 1, &self.fmt(footer), config::colors::HINT);
+            self.draw_row(status_row - 1, &self.fmt(footer), self.palette().hint);
         }
         draw_rectangle(
             self.offset_x,
             self.offset_y + status_row as f32 * self.char_h,
             self.cols as f32 * self.char_w,
             self.char_h,
-            rgba(config::colors::STATUS_BG),
+            rgba(self.palette().status_bg),
         );
-        self.draw_row(status_row, &self.fmt(&content), config::colors::STATUS_TEXT);
+        self.draw_row(status_row, &self.fmt(&content), self.palette().status_text);
         // The modem lamps themselves are dynamic (draw_status_leds); the
         // static bar only reserves their place and records the column.
         self.status_led_col.set(status_led_col);
         self.draw_row(
             status_row + 1,
             &self.border_bottom(),
-            config::colors::BORDER,
+            self.palette().border,
         );
     }
 
@@ -4795,9 +5041,9 @@ impl Renderer {
             dial.w,
             dial.h,
             Color::new(
-                config::colors::MORSE[0] as f32 / 255.0,
-                config::colors::MORSE[1] as f32 / 255.0,
-                config::colors::MORSE[2] as f32 / 255.0,
+                self.palette().morse[0] as f32 / 255.0,
+                self.palette().morse[1] as f32 / 255.0,
+                self.palette().morse[2] as f32 / 255.0,
                 0.18 * g,
             ),
         );
@@ -4805,16 +5051,16 @@ impl Renderer {
         let lerp_g = |a: f32, b: f32| a + (b - a) * g;
         let glow = Color::new(
             lerp_g(
-                config::colors::HINT[0] as f32 / 255.0,
-                config::colors::MORSE[0] as f32 / 255.0,
+                self.palette().hint[0] as f32 / 255.0,
+                self.palette().morse[0] as f32 / 255.0,
             ),
             lerp_g(
-                config::colors::HINT[1] as f32 / 255.0,
-                config::colors::MORSE[1] as f32 / 255.0,
+                self.palette().hint[1] as f32 / 255.0,
+                self.palette().morse[1] as f32 / 255.0,
             ),
             lerp_g(
-                config::colors::HINT[2] as f32 / 255.0,
-                config::colors::MORSE[2] as f32 / 255.0,
+                self.palette().hint[2] as f32 / 255.0,
+                self.palette().morse[2] as f32 / 255.0,
             ),
             lerp_g(0.4, 1.0),
         );
@@ -4882,7 +5128,7 @@ impl Renderer {
             lamp.y,
             "RX",
             small,
-            alpha(config::colors::HINT, 0.8),
+            alpha(self.palette().hint, 0.8),
         );
 
         // Teleprinter paper and platen roller.
@@ -4972,9 +5218,9 @@ impl Renderer {
         let scale_w = dial.w - 2.0 * margin;
         let px = dial.x + margin + scale_w * ether.dial_pos as f32;
         let morse_col = (
-            config::colors::MORSE[0] as f32 / 255.0,
-            config::colors::MORSE[1] as f32 / 255.0,
-            config::colors::MORSE[2] as f32 / 255.0,
+            self.palette().morse[0] as f32 / 255.0,
+            self.palette().morse[1] as f32 / 255.0,
+            self.palette().morse[2] as f32 / 255.0,
         );
         if g > 0.0 {
             // Passband: what the receiver hears, a lighter band at the pointer.
@@ -5042,7 +5288,7 @@ impl Renderer {
         let lines = ether.ether_lines(now);
         let receiving = lines.iter().any(|line| line.receiving);
         let lamp = vec2(meter.x + meter.w + 22.0, meter.y + meter.h / 2.0 - 2.0);
-        let accent = config::colors::ACCENT;
+        let accent = self.palette().accent;
         let lamp_lit = if receiving { g } else { 0.0 };
         if receiving {
             let base = [30.0f32, 50.0, 34.0];
@@ -5075,7 +5321,7 @@ impl Renderer {
             meter.y + meter.h - 6.0,
             key_label,
             small,
-            alpha(config::colors::HINT, 0.7),
+            alpha(self.palette().hint, 0.7),
         );
 
         // The copied traffic, line by line (Main._ether_lines): blit the
@@ -5208,7 +5454,7 @@ impl Renderer {
     pub fn draw_status_clock(&self) {
         let time_str = self.status_clock_text();
         let col = self.cols - 2 - time_str.len() as i32;
-        self.draw_text_at(col, self.rows - 2, &time_str, config::colors::STATUS_TEXT);
+        self.draw_text_at(col, self.rows - 2, &time_str, self.palette().status_text);
     }
 
     fn draw_glyph_centered_color(&self, center: Vec2, ch: char, size: u16, color: Color) {
